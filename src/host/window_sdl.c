@@ -15,6 +15,9 @@ struct kage_window {
   SDL_Window *sdl;
   uint32_t width;
   uint32_t height;
+  int resized;
+  kage_window_event_fn event_hook;
+  void *event_user;
 };
 
 static int g_sdl_inited;
@@ -39,9 +42,10 @@ kage_window *kage_window_create(const char *title, uint32_t width,
   }
   window->width = width;
   window->height = height;
+  window->resized = 0;
 
-  window->sdl =
-      SDL_CreateWindow(title, (int)width, (int)height, SDL_WINDOW_VULKAN);
+  window->sdl = SDL_CreateWindow(title, (int)width, (int)height,
+                                 SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
   if (window->sdl == NULL) {
     fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
     free(window);
@@ -71,12 +75,37 @@ int kage_window_poll(kage_window *window) {
     return 0;
   }
   while (SDL_PollEvent(&event)) {
+    if (window->event_hook != NULL) {
+      window->event_hook(&event, window->event_user);
+    }
     if (event.type == SDL_EVENT_QUIT) {
       return 0;
     }
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
       return 0;
     }
+    if (event.type == SDL_EVENT_WINDOW_RESIZED) {
+      if (event.window.data1 > 0 && event.window.data2 > 0) {
+        window->width = (uint32_t)event.window.data1;
+        window->height = (uint32_t)event.window.data2;
+        window->resized = 1;
+      }
+    }
+  }
+  return 1;
+}
+
+int kage_window_consume_resize(kage_window *window, uint32_t *out_w,
+                               uint32_t *out_h) {
+  if (window == NULL || !window->resized) {
+    return 0;
+  }
+  window->resized = 0;
+  if (out_w != NULL) {
+    *out_w = window->width;
+  }
+  if (out_h != NULL) {
+    *out_h = window->height;
   }
   return 1;
 }
@@ -111,4 +140,13 @@ void kage_window_size(kage_window *window, uint32_t *out_w, uint32_t *out_h) {
   if (out_h != NULL) {
     *out_h = window->height;
   }
+}
+
+void kage_window_set_event_hook(kage_window *window, kage_window_event_fn fn,
+                                void *user) {
+  if (window == NULL) {
+    return;
+  }
+  window->event_hook = fn;
+  window->event_user = user;
 }

@@ -112,8 +112,12 @@ static void test_edge_cases(void) {
   expect(rhi->cmd_begin(device, NULL, &cmd) == -1, "NULL swapchain");
   expect(rhi->swapchain_present(NULL) == -1, "present NULL");
   expect(rhi->cmd_clear(NULL, &clear) == -1, "clear NULL cmd");
-  expect(rhi->buffer_create(device, 64u, 0u, &buf) == -1, "buffer stub");
-  expect(rhi->pipeline_create(device, NULL, &pipe) == -1, "pipeline stub");
+  expect(rhi->buffer_create(device, 64u, 0u, &buf) == -1, "buffer bad usage");
+  expect(rhi->pipeline_create(device, NULL, &pipe) == -1, "pipeline NULL desc");
+  expect(rhi->buffer_create(device, 64u, KAGE_RHI_BUFFER_VERTEX, &buf) == 0,
+         "vertex buffer");
+  expect(buf != NULL, "vertex buffer non-null");
+  rhi->buffer_destroy(buf);
 
   rhi->device_destroy(NULL);
   rhi->swapchain_destroy(NULL);

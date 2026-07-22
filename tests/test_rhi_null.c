@@ -8,6 +8,7 @@
 #include "kage/rhi/rhi.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static int g_failures;
 
@@ -56,8 +57,25 @@ static void test_rhi_register_and_smoke(void) {
   clear.b = 0.3f;
   clear.a = 1.0f;
   expect(rhi->cmd_clear(cmd, &clear) == 0, "cmd_clear ok");
+  {
+    kage_rhi_buffer *vbo = NULL;
+    kage_rhi_pipeline *pipe = NULL;
+    kage_rhi_pipeline_desc pdesc;
+    float verts[15];
+    memset(&pdesc, 0, sizeof(pdesc));
+    memset(verts, 0, sizeof(verts));
+    expect(rhi->buffer_create(device, sizeof(verts), KAGE_RHI_BUFFER_VERTEX,
+                              &vbo) == 0,
+           "vbo");
+    expect(rhi->buffer_write(vbo, verts, sizeof(verts)) == 0, "vbo write");
+    expect(rhi->pipeline_create(device, &pdesc, &pipe) == 0, "pipeline");
+    expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw");
+    rhi->pipeline_destroy(pipe);
+    rhi->buffer_destroy(vbo);
+  }
   expect(rhi->cmd_end_submit(cmd) == 0, "cmd_end_submit ok");
   expect(rhi->swapchain_present(sc) == 0, "present ok");
+  expect(rhi->swapchain_resize(sc, 128u, 96u) == 0, "resize");
   rhi->swapchain_destroy(sc);
   rhi->device_destroy(device);
 

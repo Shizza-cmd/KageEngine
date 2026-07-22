@@ -14,3 +14,5 @@ compile_commands.json
 CLAUDE.md
 AGENTS.md
 .compiler_fingerprint
+imgui.ini
+/tools/

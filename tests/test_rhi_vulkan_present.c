@@ -9,8 +9,11 @@
 #include "kage/plugin.h"
 #include "kage/rhi/rhi.h"
 
+#include "../shaders/tri_spirv.h"
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int g_failures;
 
@@ -81,13 +84,47 @@ int main(void) {
   clear.b = 0.8f;
   clear.a = 1.0f;
 
-  for (frame = 0; frame < 3; ++frame) {
-    kage_rhi_cmd *cmd = NULL;
-    expect(kage_window_poll(window) == 1, "poll");
-    expect(rhi->cmd_begin(device, sc, &cmd) == 0, "cmd_begin");
-    expect(rhi->cmd_clear(cmd, &clear) == 0, "cmd_clear");
-    expect(rhi->cmd_end_submit(cmd) == 0, "cmd_end");
-    expect(rhi->swapchain_present(sc) == 0, "present");
+  {
+    kage_rhi_buffer *vbo = NULL;
+    kage_rhi_pipeline *pipe = NULL;
+    kage_rhi_pipeline_desc pdesc;
+    const float tri_verts[] = {
+        0.0f, -0.5f, 1.0f,  0.2f, 0.2f, 0.5f, 0.5f, 0.2f,
+        1.0f, 0.2f,  -0.5f, 0.5f, 0.2f, 0.2f, 1.0f,
+    };
+    expect(rhi->buffer_create(device, sizeof(tri_verts), KAGE_RHI_BUFFER_VERTEX,
+                              &vbo) == 0,
+           "vbo");
+    expect(rhi->buffer_write(vbo, tri_verts, sizeof(tri_verts)) == 0, "write");
+    memset(&pdesc, 0, sizeof(pdesc));
+    pdesc.vs_spirv = kage_tri_vert_spirv;
+    pdesc.vs_bytes = kage_tri_vert_spirv_WORDS * sizeof(uint32_t);
+    pdesc.fs_spirv = kage_tri_frag_spirv;
+    pdesc.fs_bytes = kage_tri_frag_spirv_WORDS * sizeof(uint32_t);
+    expect(rhi->pipeline_create(device, &pdesc, &pipe) == 0, "pipeline");
+
+    for (frame = 0; frame < 3; ++frame) {
+      kage_rhi_cmd *cmd = NULL;
+      expect(kage_window_poll(window) == 1, "poll");
+      expect(rhi->cmd_begin(device, sc, &cmd) == 0, "cmd_begin");
+      expect(rhi->cmd_clear(cmd, &clear) == 0, "cmd_clear");
+      expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw");
+      expect(rhi->cmd_end_submit(cmd) == 0, "cmd_end");
+      expect(rhi->swapchain_present(sc) == 0, "present");
+    }
+
+    expect(rhi->swapchain_resize(sc, 400u, 300u) == 0, "resize");
+    {
+      kage_rhi_cmd *cmd = NULL;
+      expect(rhi->cmd_begin(device, sc, &cmd) == 0, "begin after resize");
+      expect(rhi->cmd_clear(cmd, &clear) == 0, "clear after resize");
+      expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw after resize");
+      expect(rhi->cmd_end_submit(cmd) == 0, "end after resize");
+      expect(rhi->swapchain_present(sc) == 0, "present after resize");
+    }
+
+    rhi->pipeline_destroy(pipe);
+    rhi->buffer_destroy(vbo);
   }
 
   /* end без clear → hard reset → следующий кадр снова ok */

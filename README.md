@@ -1,8 +1,8 @@
 # Kage Engine
 
-Микроядро на **C11** с плагинами, SDL3-host и Hybrid RHI (null + Vulkan clear).
+Микроядро на **C11** с плагинами, SDL3-host и Hybrid RHI (null + Vulkan draw).
 
-## Быстрый старт
+## Быстрый старт (Linux)
 
 ```bash
 # Зависимости (Ubuntu): libvulkan-dev, vulkan-validationlayers, xvfb, X11/Wayland headers
@@ -16,20 +16,50 @@ xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --wind
 
 Или: `make build && make test`.
 
-SDL3: `find_package(SDL3)` или FetchContent (release-3.2.10), если пакета нет.
+## Быстрый старт (Windows)
+
+Целевая платформа для запуска host. Нужны: **Visual Studio 2022** (C++), **CMake**, **Vulkan SDK**, сеть для FetchContent SDL3 при отсутствии системного пакета.
+
+```bat
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --config Debug
+ctest --test-dir build -C Debug --output-on-failure
+
+build\Debug\kage_host.exe --plugin build\Debug\plugins\kage_rhi_null.dll --frames 3
+build\Debug\kage_host.exe --plugin build\Debug\plugins\kage_rhi_vulkan.dll --window --frames 60
+```
+
+С Ninja + MSVC:
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames 60
+```
+
+### Windows smoke checklist
+
+- [ ] `kage_rhi_null.dll` загружается (`--frames 3`)
+- [ ] `kage_rhi_vulkan.dll` + `--window` рисует треугольник без ошибки
+- [ ] Закрытие окна / Ctrl+C завершает host
+
+SDL3: `find_package(SDL3)` или FetchContent (release-3.2.10).
 
 ## CLI host
 
 ```
-kage_host [--plugin path.so]... [--frames N] [--window] [--validation]
+kage_host [--plugin path]... [--frames N] [--window] [--validation]
 ```
 
 | Флаг | Назначение |
 |------|------------|
-| `--plugin` | Путь к `.so` (можно несколько) |
+| `--plugin` | Путь к `.so` / `.dll` (можно несколько) |
 | `--frames N` | Число кадров |
-| `--window` | SDL3 1280×720 + swapchain clear/present |
+| `--window` | SDL3 окно + clear/draw/present |
 | `--validation` | `VK_LAYER_KHRONOS_validation` |
+| `--mesh path` | glTF вместо встроенного треугольника |
+| `--imgui` | Dear ImGui overlay (FPS / clear color) |
+| `--ecs` | Flecs demo (Position + sleeping) |
 
 ## Документация
 
@@ -50,9 +80,10 @@ kage_host [--plugin path.so]... [--frames N] [--window] [--validation]
 
 ## Требования
 
-- CMake 3.20+, GCC/Clang C11/C++20
-- Linux: `dlopen`, Vulkan loader, сеть при первом FetchContent SDL3
-- Для окна: X11/Xvfb
+- CMake 3.20+, GCC/Clang C11/C++20 или MSVC 2022
+- Linux: `dlopen`; Windows: `LoadLibrary`
+- Vulkan loader + GPU-драйвер для окна
+- Для Linux CI без дисплея: Xvfb
 
 ## Make
 

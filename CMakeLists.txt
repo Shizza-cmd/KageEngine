@@ -56,9 +56,117 @@ target_link_libraries(kage_host_window PUBLIC SDL3::SDL3)
 kage_set_c_warnings(kage_host_window)
 set_target_properties(kage_host_window PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# meshoptimizer для asset pipeline.
+include(FetchContent)
+FetchContent_Declare(
+  meshoptimizer
+  GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
+  GIT_TAG v0.22
+  GIT_SHALLOW TRUE
+)
+set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(meshoptimizer)
+
+add_library(kage_mesh STATIC src/host/mesh_gltf.c src/host/cgltf_impl.c)
+target_include_directories(kage_mesh PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf
+)
+target_link_libraries(kage_mesh PUBLIC meshoptimizer)
+kage_set_c_warnings(kage_mesh)
+# Vendor cgltf: отключаем строгие conversion-warnings на vendor.
+if(NOT MSVC)
+  set_source_files_properties(src/host/cgltf_impl.c PROPERTIES
+    COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+  )
+else()
+  target_compile_definitions(kage_mesh PRIVATE _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(kage_mesh PRIVATE /wd4244 /wd4267 /wd4018 /wd4245 /wd4389 /wd4996)
+endif()
+
+add_library(kage_texture_stb STATIC src/host/texture_stb.c)
+target_include_directories(kage_texture_stb PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+)
+if(UNIX)
+  target_link_libraries(kage_texture_stb PUBLIC m)
+endif()
+if(NOT MSVC)
+  target_compile_options(kage_texture_stb PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+
 add_executable(kage_host src/host/main.cpp)
-target_link_libraries(kage_host PRIVATE kage_core kage_host_window)
+target_link_libraries(kage_host PRIVATE kage_core kage_host_window kage_mesh)
 kage_set_cxx_warnings(kage_host)
+
+option(KAGE_WITH_FLECS "Build Flecs ECS helper" ON)
+if(KAGE_WITH_FLECS)
+  FetchContent_Declare(
+    flecs
+    GIT_REPOSITORY https://github.com/SanderMertens/flecs.git
+    GIT_TAG v4.0.5
+    GIT_SHALLOW TRUE
+  )
+  set(FLECS_STATIC ON CACHE BOOL "" FORCE)
+  set(FLECS_SHARED OFF CACHE BOOL "" FORCE)
+  set(FLECS_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(flecs)
+  add_library(kage_ecs STATIC src/host/ecs_world.c)
+  target_include_directories(kage_ecs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/host)
+  target_link_libraries(kage_ecs PUBLIC flecs::flecs_static)
+  if(NOT MSVC)
+    target_compile_options(kage_ecs PRIVATE -Wno-conversion -Wno-shadow -Wno-pedantic)
+  endif()
+  target_link_libraries(kage_host PRIVATE kage_ecs)
+  target_compile_definitions(kage_host PRIVATE KAGE_HAS_FLECS=1)
+
+  add_executable(test_ecs tests/test_ecs.c)
+  target_link_libraries(test_ecs PRIVATE kage_ecs)
+  if(NOT MSVC)
+    target_compile_options(test_ecs PRIVATE -Wno-conversion)
+  endif()
+  add_test(NAME test_ecs COMMAND test_ecs)
+endif()
+
+option(KAGE_WITH_IMGUI "Build Dear ImGui overlay in kage_host" ON)
+if(KAGE_WITH_IMGUI AND KAGE_WITH_VULKAN)
+  find_package(Vulkan QUIET)
+  if(Vulkan_FOUND)
+    FetchContent_Declare(
+      imgui
+      GIT_REPOSITORY https://github.com/ocornut/imgui.git
+      GIT_TAG v1.91.8
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(imgui)
+    if(NOT imgui_POPULATED)
+      FetchContent_Populate(imgui)
+    endif()
+    add_library(kage_imgui STATIC
+      src/host/imgui_layer.cpp
+      ${imgui_SOURCE_DIR}/imgui.cpp
+      ${imgui_SOURCE_DIR}/imgui_draw.cpp
+      ${imgui_SOURCE_DIR}/imgui_tables.cpp
+      ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+      ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+      ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
+    )
+    target_include_directories(kage_imgui PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${imgui_SOURCE_DIR}
+      ${imgui_SOURCE_DIR}/backends
+    )
+    target_link_libraries(kage_imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
+    target_compile_definitions(kage_imgui PUBLIC KAGE_HAS_IMGUI=1)
+    if(NOT MSVC)
+      target_compile_options(kage_imgui PRIVATE -Wno-conversion -Wno-shadow)
+    endif()
+    target_link_libraries(kage_host PRIVATE kage_imgui)
+    target_compile_definitions(kage_host PRIVATE KAGE_HAS_IMGUI=1)
+  endif()
+endif()
 
 function(kage_add_plugin name)
   add_library(${name} MODULE ${ARGN})
@@ -85,6 +193,7 @@ if(KAGE_WITH_VULKAN)
     set(KAGE_VULKAN_AVAILABLE ON)
     kage_add_plugin(kage_rhi_vulkan plugins/rhi_vulkan/rhi_vulkan.c)
     target_link_libraries(kage_rhi_vulkan PRIVATE Vulkan::Vulkan SDL3::SDL3)
+    target_compile_definitions(kage_rhi_vulkan PRIVATE KAGE_RHI_VULKAN_BUILD=1)
     # Плагин вызывает SDL_Vulkan_*; PIC уже через MODULE.
   else()
     message(WARNING "KAGE_WITH_VULKAN=ON, but Vulkan SDK not found; plugin skipped")
@@ -104,6 +213,24 @@ kage_add_test(test_alloc tests/test_alloc.c)
 kage_add_test(test_event tests/test_event.c)
 kage_add_test(test_plugin tests/test_plugin.c)
 kage_add_test(test_rhi_include tests/test_rhi_include.c)
+
+add_executable(test_mesh_gltf tests/test_mesh_gltf.c)
+target_link_libraries(test_mesh_gltf PRIVATE kage_mesh)
+kage_set_c_warnings(test_mesh_gltf)
+add_test(NAME test_mesh_gltf COMMAND test_mesh_gltf
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(test_texture_stb
+  tests/test_texture_stb.c
+  plugins/rhi_null/rhi_null.c
+)
+target_include_directories(test_texture_stb PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(test_texture_stb PRIVATE kage_core kage_texture_stb)
+kage_set_c_warnings(test_texture_stb)
+add_test(NAME test_texture_stb COMMAND test_texture_stb
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_rhi_null
   tests/test_rhi_null.c
@@ -125,6 +252,7 @@ if(KAGE_VULKAN_AVAILABLE)
     ${CMAKE_CURRENT_SOURCE_DIR}/include
   )
   target_link_libraries(test_rhi_vulkan PRIVATE kage_core Vulkan::Vulkan SDL3::SDL3)
+  target_compile_definitions(test_rhi_vulkan PRIVATE KAGE_RHI_VULKAN_BUILD=1)
   kage_set_c_warnings(test_rhi_vulkan)
   add_test(NAME test_rhi_vulkan COMMAND test_rhi_vulkan)
 
@@ -138,6 +266,7 @@ if(KAGE_VULKAN_AVAILABLE)
   target_link_libraries(test_rhi_vulkan_present PRIVATE
     kage_core kage_host_window Vulkan::Vulkan
   )
+  target_compile_definitions(test_rhi_vulkan_present PRIVATE KAGE_RHI_VULKAN_BUILD=1)
   kage_set_c_warnings(test_rhi_vulkan_present)
 
   find_program(KAGE_XVFB_RUN xvfb-run)
