@@ -39,10 +39,13 @@ int main(void) {
   uint32_t h = 240u;
   int frame;
 
+  /* DISPLAY нужен только на Unix (xvfb). На Windows SDL окно без него. */
+#if !defined(_WIN32)
   if (getenv("DISPLAY") == NULL) {
     fprintf(stderr, "SKIP: DISPLAY not set (use xvfb-run)\n");
     return 77;
   }
+#endif
 
   expect(kage_api_init(&rt, 4096) == 0, "api_init");
   kage_plugin_manager_init(&mgr, &rt.api);

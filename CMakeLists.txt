@@ -253,9 +253,6 @@ if(KAGE_VULKAN_AVAILABLE)
   )
   target_link_libraries(test_rhi_vulkan PRIVATE kage_core Vulkan::Vulkan SDL3::SDL3)
   target_compile_definitions(test_rhi_vulkan PRIVATE KAGE_RHI_VULKAN_BUILD=1)
-  if(MSVC)
-    target_compile_definitions(test_rhi_vulkan PRIVATE _CRT_SECURE_NO_WARNINGS)
-  endif()
   kage_set_c_warnings(test_rhi_vulkan)
   add_test(NAME test_rhi_vulkan COMMAND test_rhi_vulkan)
 
@@ -270,10 +267,6 @@ if(KAGE_VULKAN_AVAILABLE)
     kage_core kage_host_window Vulkan::Vulkan
   )
   target_compile_definitions(test_rhi_vulkan_present PRIVATE KAGE_RHI_VULKAN_BUILD=1)
-  if(MSVC)
-    target_compile_definitions(test_rhi_vulkan_present PRIVATE
-      _CRT_SECURE_NO_WARNINGS)
-  endif()
   kage_set_c_warnings(test_rhi_vulkan_present)
 
   find_program(KAGE_XVFB_RUN xvfb-run)

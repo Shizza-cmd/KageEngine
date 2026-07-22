@@ -129,10 +129,26 @@ static void test_edge_cases(void) {
 }
 
 int main(void) {
-  const char *require_gpu = getenv("KAGE_TEST_REQUIRE_GPU");
+  int require_gpu = 0;
+#if defined(_MSC_VER)
+  {
+    char *buf = NULL;
+    size_t len = 0u;
+    if (_dupenv_s(&buf, &len, "KAGE_TEST_REQUIRE_GPU") == 0 && buf != NULL &&
+        buf[0] == '1') {
+      require_gpu = 1;
+    }
+    free(buf);
+  }
+#else
+  {
+    const char *v = getenv("KAGE_TEST_REQUIRE_GPU");
+    require_gpu = (v != NULL && v[0] == '1') ? 1 : 0;
+  }
+#endif
 
   test_device_smoke();
-  if (g_skip && require_gpu != NULL && require_gpu[0] == '1') {
+  if (g_skip && require_gpu != 0) {
     fprintf(stderr, "KAGE_TEST_REQUIRE_GPU=1 but no device\n");
     return 1;
   }
