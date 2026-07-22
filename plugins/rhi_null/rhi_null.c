@@ -173,6 +173,25 @@ static int null_cmd_draw_indexed(kage_rhi_cmd *cmd, kage_rhi_pipeline *pipeline,
   return 0;
 }
 
+static int null_cmd_bind_texture(kage_rhi_cmd *cmd, kage_rhi_texture *texture) {
+  if (cmd == NULL || cmd != &g_cmd || !g_cmd.alive) {
+    return -1;
+  }
+  if (texture != NULL && (texture != &g_texture || !g_texture.alive)) {
+    return -1;
+  }
+  return 0;
+}
+
+static int null_cmd_set_translation(kage_rhi_cmd *cmd, float x, float y) {
+  (void)x;
+  (void)y;
+  if (cmd == NULL || cmd != &g_cmd || !g_cmd.alive) {
+    return -1;
+  }
+  return 0;
+}
+
 static int null_cmd_end_submit(kage_rhi_cmd *cmd) {
   if (cmd == NULL || cmd != &g_cmd || !g_cmd.alive) {
     return -1;
@@ -286,6 +305,8 @@ static const kage_rhi_vtable g_null_vtable = {
     .cmd_clear = null_cmd_clear,
     .cmd_draw = null_cmd_draw,
     .cmd_draw_indexed = null_cmd_draw_indexed,
+    .cmd_bind_texture = null_cmd_bind_texture,
+    .cmd_set_translation = null_cmd_set_translation,
     .cmd_end_submit = null_cmd_end_submit,
     .buffer_create = null_buffer_create,
     .buffer_destroy = null_buffer_destroy,

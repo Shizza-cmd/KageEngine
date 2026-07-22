@@ -97,7 +97,7 @@ if(NOT MSVC)
 endif()
 
 add_executable(kage_host src/host/main.cpp)
-target_link_libraries(kage_host PRIVATE kage_core kage_host_window kage_mesh)
+target_link_libraries(kage_host PRIVATE kage_core kage_host_window kage_mesh kage_texture_stb)
 kage_set_cxx_warnings(kage_host)
 
 option(KAGE_WITH_FLECS "Build Flecs ECS helper" ON)

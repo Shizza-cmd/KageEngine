@@ -9,7 +9,7 @@
 #include "kage/plugin.h"
 #include "kage/rhi/rhi.h"
 
-#include "../shaders/tri_spirv.h"
+#include "../shaders/tri_tex_spirv.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,10 +97,10 @@ int main(void) {
            "vbo");
     expect(rhi->buffer_write(vbo, tri_verts, sizeof(tri_verts)) == 0, "write");
     memset(&pdesc, 0, sizeof(pdesc));
-    pdesc.vs_spirv = kage_tri_vert_spirv;
-    pdesc.vs_bytes = kage_tri_vert_spirv_WORDS * sizeof(uint32_t);
-    pdesc.fs_spirv = kage_tri_frag_spirv;
-    pdesc.fs_bytes = kage_tri_frag_spirv_WORDS * sizeof(uint32_t);
+    pdesc.vs_spirv = kage_tri_tex_vert_spirv;
+    pdesc.vs_bytes = kage_tri_tex_vert_spirv_WORDS * sizeof(uint32_t);
+    pdesc.fs_spirv = kage_tri_tex_frag_spirv;
+    pdesc.fs_bytes = kage_tri_tex_frag_spirv_WORDS * sizeof(uint32_t);
     expect(rhi->pipeline_create(device, &pdesc, &pipe) == 0, "pipeline");
 
     for (frame = 0; frame < 3; ++frame) {
@@ -108,6 +108,9 @@ int main(void) {
       expect(kage_window_poll(window) == 1, "poll");
       expect(rhi->cmd_begin(device, sc, &cmd) == 0, "cmd_begin");
       expect(rhi->cmd_clear(cmd, &clear) == 0, "cmd_clear");
+      expect(rhi->cmd_bind_texture(cmd, NULL) == 0, "bind white");
+      expect(rhi->cmd_set_translation(cmd, 0.05f * (float)frame, 0.0f) == 0,
+             "translation");
       expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw");
       expect(rhi->cmd_end_submit(cmd) == 0, "cmd_end");
       expect(rhi->swapchain_present(sc) == 0, "present");
@@ -118,6 +121,9 @@ int main(void) {
       kage_rhi_cmd *cmd = NULL;
       expect(rhi->cmd_begin(device, sc, &cmd) == 0, "begin after resize");
       expect(rhi->cmd_clear(cmd, &clear) == 0, "clear after resize");
+      expect(rhi->cmd_bind_texture(cmd, NULL) == 0, "bind after resize");
+      expect(rhi->cmd_set_translation(cmd, 0.0f, 0.0f) == 0,
+             "trans after resize");
       expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw after resize");
       expect(rhi->cmd_end_submit(cmd) == 0, "end after resize");
       expect(rhi->swapchain_present(sc) == 0, "present after resize");

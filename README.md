@@ -11,7 +11,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 
 ./build/kage_host --plugin ./build/plugins/kage_rhi_null.so --frames 3
-xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --window --frames 60
+xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so \
+  --window --texture --ecs --frames 60
 ```
 
 Или: `make build && make test`.
@@ -26,7 +27,7 @@ cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure
 
 build\Debug\kage_host.exe --plugin build\Debug\plugins\kage_rhi_null.dll --frames 3
-build\Debug\kage_host.exe --plugin build\Debug\plugins\kage_rhi_vulkan.dll --window --frames 60
+build\Debug\kage_host.exe --plugin build\Debug\plugins\kage_rhi_vulkan.dll --window --texture --ecs --frames 60
 ```
 
 С Ninja + MSVC:
@@ -34,14 +35,15 @@ build\Debug\kage_host.exe --plugin build\Debug\plugins\kage_rhi_vulkan.dll --win
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames 60
+build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --texture --frames 60
 ```
 
 ### Windows smoke checklist
 
 - [ ] `kage_rhi_null.dll` загружается (`--frames 3`)
 - [ ] `kage_rhi_vulkan.dll` + `--window` рисует треугольник без ошибки
-- [ ] Закрытие окна / Ctrl+C завершает host
+- [ ] `--texture` / `--ecs` без ERROR
+- [ ] Закрытие окна / Ctrl+C завершает host (`--frames 0`)
 
 SDL3: `find_package(SDL3)` или FetchContent (release-3.2.10).
 
@@ -49,17 +51,19 @@ SDL3: `find_package(SDL3)` или FetchContent (release-3.2.10).
 
 ```
 kage_host [--plugin path]... [--frames N] [--window] [--validation]
+          [--mesh path] [--texture [path]] [--imgui] [--ecs]
 ```
 
 | Флаг | Назначение |
 |------|------------|
 | `--plugin` | Путь к `.so` / `.dll` (можно несколько) |
-| `--frames N` | Число кадров |
+| `--frames N` | Число кадров; `0` = до закрытия окна / Ctrl+C |
 | `--window` | SDL3 окно + clear/draw/present |
 | `--validation` | `VK_LAYER_KHRONOS_validation` |
 | `--mesh path` | glTF вместо встроенного треугольника |
+| `--texture [path]` | RGBA текстура (default `assets/pixel.png`) |
 | `--imgui` | Dear ImGui overlay (FPS / clear color) |
-| `--ecs` | Flecs demo (Position + sleeping) |
+| `--ecs` | Flecs: Position → `cmd_set_translation` + draw |
 
 ## Документация
 

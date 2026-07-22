@@ -31,6 +31,12 @@ int kage_ecs_wake(kage_ecs_world *world, uint64_t id);
 /** Прогресс систем; out_count — число активных Position. */
 void kage_ecs_progress(kage_ecs_world *world, float dt, uint32_t *out_active);
 
+typedef void (*kage_ecs_position_fn)(const kage_ecs_position *pos, void *user);
+
+/** Вызывает fn для каждой активной (не sleeping) Position. */
+void kage_ecs_foreach_position(kage_ecs_world *world, kage_ecs_position_fn fn,
+                               void *user);
+
 #ifdef __cplusplus
 }
 #endif

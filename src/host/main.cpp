@@ -4,6 +4,7 @@
  */
 
 #include "mesh_gltf.h"
+#include "texture_stb.h"
 #include "window_sdl.h"
 
 #if defined(KAGE_HAS_IMGUI)
@@ -20,7 +21,7 @@
 #include "kage/plugin.h"
 #include "kage/rhi/rhi.h"
 
-#include "../../shaders/tri_spirv.h"
+#include "../../shaders/tri_tex_spirv.h"
 
 #include <atomic>
 #include <climits>
@@ -41,6 +42,7 @@ struct host_state {
   kage_rhi_buffer *vbo;
   kage_rhi_buffer *ibo;
   kage_rhi_pipeline *pipeline;
+  kage_rhi_texture *texture;
   uint32_t draw_vertices;
   uint32_t draw_indices;
 #if defined(KAGE_HAS_IMGUI)
@@ -52,20 +54,27 @@ struct host_state {
 #endif
 };
 
+struct draw_ctx {
+  host_state *st;
+  kage_rhi_cmd *cmd;
+  int rc;
+  int drew;
+};
+
 static void kage_on_signal(int /*sig*/) {
   g_running.store(false);
 }
 
-static int parse_positive_int(const char *s) {
+/** Парсит N кадров; 0 = бесконечно (до закрытия окна / сигнала). */
+static int parse_frames_arg(const char *s) {
   char *end = nullptr;
   unsigned long value = 0ul;
   if (s == nullptr || *s == '\0') {
-    return 1;
+    return 3;
   }
   value = std::strtoul(s, &end, 10);
-  if (end == s || *end != '\0' || value == 0ul ||
-      value > (unsigned long)INT_MAX) {
-    return 1;
+  if (end == s || *end != '\0' || value > (unsigned long)INT_MAX) {
+    return 3;
   }
   return (int)value;
 }
@@ -84,6 +93,10 @@ static void host_cleanup(host_state *st) {
     if (st->pipeline != nullptr && st->rhi->pipeline_destroy != nullptr) {
       st->rhi->pipeline_destroy(st->pipeline);
       st->pipeline = nullptr;
+    }
+    if (st->texture != nullptr && st->rhi->texture_destroy != nullptr) {
+      st->rhi->texture_destroy(st->texture);
+      st->texture = nullptr;
     }
     if (st->ibo != nullptr && st->rhi->buffer_destroy != nullptr) {
       st->rhi->buffer_destroy(st->ibo);
@@ -120,6 +133,36 @@ static void host_cleanup(host_state *st) {
   }
 }
 
+static int host_draw_mesh(host_state *st, kage_rhi_cmd *cmd) {
+  if (st == nullptr || cmd == nullptr || st->rhi == nullptr ||
+      st->pipeline == nullptr || st->vbo == nullptr) {
+    return -1;
+  }
+  if (st->ibo != nullptr && st->draw_indices > 0u &&
+      st->rhi->cmd_draw_indexed != nullptr) {
+    return st->rhi->cmd_draw_indexed(cmd, st->pipeline, st->vbo, st->ibo,
+                                     st->draw_indices);
+  }
+  return st->rhi->cmd_draw(cmd, st->pipeline, st->vbo, st->draw_vertices);
+}
+
+#if defined(KAGE_HAS_FLECS)
+static void host_draw_at_position(const kage_ecs_position *pos, void *user) {
+  draw_ctx *ctx = (draw_ctx *)user;
+  if (ctx == nullptr || ctx->rc != 0 || pos == nullptr || ctx->st == nullptr ||
+      ctx->st->rhi == nullptr) {
+    return;
+  }
+  if (ctx->st->rhi->cmd_set_translation == nullptr ||
+      ctx->st->rhi->cmd_set_translation(ctx->cmd, pos->x, pos->y) != 0) {
+    ctx->rc = -1;
+    return;
+  }
+  ctx->rc = host_draw_mesh(ctx->st, ctx->cmd);
+  ctx->drew = 1;
+}
+#endif
+
 int main(int argc, char **argv) {
   const char *plugins[KAGE_PLUGIN_MAX];
   uint32_t plugin_count = 0;
@@ -128,8 +171,10 @@ int main(int argc, char **argv) {
   int enable_validation = 0;
   int use_imgui = 0;
   int use_ecs = 0;
+  int use_texture = 0;
   int exit_code = 0;
   const char *mesh_path = nullptr;
+  const char *texture_path = nullptr;
   kage_runtime rt{};
   kage_plugin_manager mgr{};
   host_state st{};
@@ -155,21 +200,29 @@ int main(int argc, char **argv) {
       }
       plugins[plugin_count++] = argv[++i];
     } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-      frames = parse_positive_int(argv[++i]);
+      frames = parse_frames_arg(argv[++i]);
     } else if (std::strcmp(argv[i], "--window") == 0) {
       use_window = 1;
     } else if (std::strcmp(argv[i], "--validation") == 0) {
       enable_validation = 1;
     } else if (std::strcmp(argv[i], "--mesh") == 0 && i + 1 < argc) {
       mesh_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--texture") == 0) {
+      use_texture = 1;
+      if (i + 1 < argc && argv[i + 1][0] != '-') {
+        texture_path = argv[++i];
+      } else {
+        texture_path = "assets/pixel.png";
+      }
     } else if (std::strcmp(argv[i], "--imgui") == 0) {
       use_imgui = 1;
     } else if (std::strcmp(argv[i], "--ecs") == 0) {
       use_ecs = 1;
     } else if (std::strcmp(argv[i], "--help") == 0) {
       std::printf("usage: kage_host [--plugin path]... [--frames N] "
-                  "[--window] [--validation] [--mesh path.gltf] [--imgui] "
-                  "[--ecs]\n");
+                  "[--window] [--validation] [--mesh path.gltf] "
+                  "[--texture [path.png]] [--imgui] [--ecs]\n"
+                  "  --frames 0  run until window close / Ctrl+C\n");
       return 0;
     } else {
       std::fprintf(stderr, "unknown arg: %s\n", argv[i]);
@@ -193,8 +246,8 @@ int main(int argc, char **argv) {
       exit_code = 1;
       goto cleanup;
     }
-    (void)kage_ecs_spawn(st.ecs, 0.0f, 0.0f);
-    (void)kage_ecs_spawn(st.ecs, 1.0f, 0.0f);
+    (void)kage_ecs_spawn(st.ecs, -0.25f, 0.15f);
+    (void)kage_ecs_spawn(st.ecs, 0.25f, -0.15f);
     kage_log_info(&rt.log, "ecs ready (2 entities)");
   }
 #else
@@ -257,7 +310,9 @@ int main(int argc, char **argv) {
 
     if (use_window) {
       if (st.rhi->buffer_create == nullptr || st.rhi->buffer_write == nullptr ||
-          st.rhi->pipeline_create == nullptr || st.rhi->cmd_draw == nullptr) {
+          st.rhi->pipeline_create == nullptr || st.rhi->cmd_draw == nullptr ||
+          st.rhi->cmd_bind_texture == nullptr ||
+          st.rhi->cmd_set_translation == nullptr) {
         kage_log_error(&rt.log, "rhi vtable missing draw path");
         exit_code = 1;
         goto cleanup;
@@ -311,11 +366,37 @@ int main(int argc, char **argv) {
         goto cleanup;
       }
 
+      if (use_texture) {
+        int tw = 0;
+        int th = 0;
+        unsigned char *rgba = kage_texture_load_rgba(texture_path, &tw, &th);
+        if (rgba == nullptr || tw <= 0 || th <= 0) {
+          kage_log_error(&rt.log, "texture load failed: %s", texture_path);
+          exit_code = 1;
+          goto cleanup;
+        }
+        if (st.rhi->texture_create == nullptr ||
+            st.rhi->texture_write == nullptr ||
+            st.rhi->texture_create(st.device, (uint32_t)tw, (uint32_t)th,
+                                   KAGE_RHI_FORMAT_RGBA8_UNORM,
+                                   &st.texture) != 0 ||
+            st.rhi->texture_write(st.texture, rgba,
+                                  (size_t)tw * (size_t)th * 4u) != 0) {
+          kage_texture_free(rgba);
+          kage_log_error(&rt.log, "rhi texture upload failed");
+          exit_code = 1;
+          goto cleanup;
+        }
+        kage_texture_free(rgba);
+        kage_log_info(&rt.log, "texture ready: %s (%dx%d)", texture_path, tw,
+                      th);
+      }
+
       kage_rhi_pipeline_desc pdesc{};
-      pdesc.vs_spirv = kage_tri_vert_spirv;
-      pdesc.vs_bytes = kage_tri_vert_spirv_WORDS * sizeof(uint32_t);
-      pdesc.fs_spirv = kage_tri_frag_spirv;
-      pdesc.fs_bytes = kage_tri_frag_spirv_WORDS * sizeof(uint32_t);
+      pdesc.vs_spirv = kage_tri_tex_vert_spirv;
+      pdesc.vs_bytes = kage_tri_tex_vert_spirv_WORDS * sizeof(uint32_t);
+      pdesc.fs_spirv = kage_tri_tex_frag_spirv;
+      pdesc.fs_bytes = kage_tri_tex_frag_spirv_WORDS * sizeof(uint32_t);
       if (st.rhi->pipeline_create(st.device, &pdesc, &st.pipeline) != 0 ||
           st.pipeline == nullptr) {
         kage_log_error(&rt.log, "rhi pipeline_create failed");
@@ -361,7 +442,8 @@ int main(int argc, char **argv) {
   clear.b = 0.28f;
   clear.a = 1.0f;
 
-  for (int frame = 0; frame < frames && g_running.load(); ++frame) {
+  for (int frame = 0; (frames == 0 || frame < frames) && g_running.load();
+       ++frame) {
     uint32_t resized_w = 0u;
     uint32_t resized_h = 0u;
     if (st.window != nullptr) {
@@ -384,6 +466,16 @@ int main(int argc, char **argv) {
     kage_arena_reset(&rt.frame_arena);
     const float dt = 1.0f / 60.0f;
 
+#if defined(KAGE_HAS_FLECS)
+    if (st.ecs != nullptr) {
+      uint32_t active = 0u;
+      kage_ecs_progress(st.ecs, dt, &active);
+      if (frame == 0) {
+        kage_log_info(&rt.log, "ecs active entities: %u", active);
+      }
+    }
+#endif
+
     if (use_window && st.rhi != nullptr && st.device != nullptr &&
         st.sc != nullptr) {
       kage_rhi_cmd *cmd = nullptr;
@@ -396,14 +488,27 @@ int main(int argc, char **argv) {
         goto cleanup;
       } else {
         int draw_rc = 0;
-        if (st.pipeline != nullptr && st.vbo != nullptr) {
-          if (st.ibo != nullptr && st.draw_indices > 0u &&
-              st.rhi->cmd_draw_indexed != nullptr) {
-            draw_rc = st.rhi->cmd_draw_indexed(cmd, st.pipeline, st.vbo, st.ibo,
-                                               st.draw_indices);
-          } else {
-            draw_rc =
-                st.rhi->cmd_draw(cmd, st.pipeline, st.vbo, st.draw_vertices);
+        if (st.rhi->cmd_bind_texture(cmd, st.texture) != 0) {
+          draw_rc = -1;
+        } else if (st.pipeline != nullptr && st.vbo != nullptr) {
+#if defined(KAGE_HAS_FLECS)
+          if (st.ecs != nullptr) {
+            draw_ctx ctx{};
+            ctx.st = &st;
+            ctx.cmd = cmd;
+            kage_ecs_foreach_position(st.ecs, host_draw_at_position, &ctx);
+            draw_rc = ctx.rc;
+            if (draw_rc == 0 && ctx.drew == 0) {
+              /* все sleeping — пустой кадр ok */
+            }
+          } else
+#endif
+          {
+            if (st.rhi->cmd_set_translation(cmd, 0.0f, 0.0f) != 0) {
+              draw_rc = -1;
+            } else {
+              draw_rc = host_draw_mesh(&st, cmd);
+            }
           }
         }
 #if defined(KAGE_HAS_IMGUI)
@@ -421,15 +526,6 @@ int main(int argc, char **argv) {
     }
 
     kage_plugin_tick_all(&mgr, dt);
-#if defined(KAGE_HAS_FLECS)
-    if (st.ecs != nullptr) {
-      uint32_t active = 0u;
-      kage_ecs_progress(st.ecs, dt, &active);
-      if (frame == 0) {
-        kage_log_info(&rt.log, "ecs active entities: %u", active);
-      }
-    }
-#endif
     (void)kage_event_publish(&rt.bus, KAGE_EVENT_FRAME, &dt);
   }
 
