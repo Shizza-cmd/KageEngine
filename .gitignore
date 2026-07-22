@@ -5,3 +5,5 @@ compile_commands.json
 *.so
 .cache/
 .cursor/
+.compiler_fingerprint
+
