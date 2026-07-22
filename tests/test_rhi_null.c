@@ -69,7 +69,20 @@ static void test_rhi_register_and_smoke(void) {
            "vbo");
     expect(rhi->buffer_write(vbo, verts, sizeof(verts)) == 0, "vbo write");
     expect(rhi->pipeline_create(device, &pdesc, &pipe) == 0, "pipeline");
+    expect(rhi->cmd_bind_texture(cmd, NULL) == 0, "bind white");
+    expect(rhi->cmd_set_translation(cmd, 0.1f, -0.05f) == 0, "translation");
     expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw");
+    {
+      kage_rhi_texture *tex = NULL;
+      unsigned char px[4] = {255u, 0u, 0u, 255u};
+      expect(rhi->texture_create(device, 1u, 1u, KAGE_RHI_FORMAT_RGBA8_UNORM,
+                                 &tex) == 0,
+             "tex create");
+      expect(rhi->texture_write(tex, px, 4u) == 0, "tex write");
+      expect(rhi->cmd_bind_texture(cmd, tex) == 0, "bind tex");
+      expect(rhi->cmd_draw(cmd, pipe, vbo, 3u) == 0, "draw textured");
+      rhi->texture_destroy(tex);
+    }
     rhi->pipeline_destroy(pipe);
     rhi->buffer_destroy(vbo);
   }

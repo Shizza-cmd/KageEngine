@@ -127,3 +127,20 @@ void kage_ecs_progress(kage_ecs_world *world, float dt, uint32_t *out_active) {
   }
   (void)world->last_moved;
 }
+
+void kage_ecs_foreach_position(kage_ecs_world *world, kage_ecs_position_fn fn,
+                               void *user) {
+  ecs_iter_t it;
+  if (world == NULL || world->world == NULL || world->active_query == NULL ||
+      fn == NULL) {
+    return;
+  }
+  it = ecs_query_iter(world->world, world->active_query);
+  while (ecs_query_next(&it)) {
+    kage_ecs_position *p = ecs_field(&it, kage_ecs_position, 0);
+    int32_t i;
+    for (i = 0; i < it.count; ++i) {
+      fn(&p[i], user);
+    }
+  }
+}

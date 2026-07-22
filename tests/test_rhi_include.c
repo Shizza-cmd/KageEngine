@@ -17,6 +17,8 @@ int main(void) {
   vt.swapchain_present = NULL;
   vt.cmd_begin = NULL;
   vt.cmd_clear = NULL;
+  vt.cmd_bind_texture = NULL;
+  vt.cmd_set_translation = NULL;
   vt.cmd_end_submit = NULL;
   vt.buffer_create = NULL;
   vt.buffer_destroy = NULL;

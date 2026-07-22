@@ -7,6 +7,13 @@
 
 #include <stdio.h>
 
+static void count_pos(const kage_ecs_position *pos, void *user) {
+  uint32_t *n = (uint32_t *)user;
+  if (pos != NULL && n != NULL) {
+    (*n)++;
+  }
+}
+
 int main(void) {
   kage_ecs_world *world = kage_ecs_create();
   uint64_t a;
@@ -51,6 +58,15 @@ int main(void) {
     fprintf(stderr, "FAIL: after wake active=%u\n", active);
     kage_ecs_destroy(world);
     return 1;
+  }
+  {
+    uint32_t seen = 0u;
+    kage_ecs_foreach_position(world, count_pos, &seen);
+    if (seen != 2u) {
+      fprintf(stderr, "FAIL: foreach seen=%u\n", seen);
+      kage_ecs_destroy(world);
+      return 1;
+    }
   }
   kage_ecs_destroy(world);
   printf("test_ecs: ok\n");
