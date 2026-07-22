@@ -1,0 +1,105 @@
+/**
+ * @file test_rhi_vulkan_present.c
+ * @brief SDL window + Vulkan clear/present (под xvfb-run в CI).
+ */
+
+#include "window_sdl.h"
+
+#include "kage/api.h"
+#include "kage/plugin.h"
+#include "kage/rhi/rhi.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+static int g_failures;
+
+static void expect(int cond, const char *msg) {
+  if (!cond) {
+    fprintf(stderr, "FAIL: %s\n", msg);
+    g_failures++;
+  }
+}
+
+const kage_plugin_desc *kage_plugin_entry(void);
+
+int main(void) {
+  kage_runtime rt;
+  kage_plugin_manager mgr;
+  const kage_rhi_vtable *rhi;
+  kage_window *window;
+  kage_rhi_device *device = NULL;
+  kage_rhi_swapchain *sc = NULL;
+  kage_rhi_device_desc desc;
+  kage_rhi_clear clear;
+  uint32_t w = 320u;
+  uint32_t h = 240u;
+  int frame;
+
+  if (getenv("DISPLAY") == NULL) {
+    fprintf(stderr, "SKIP: DISPLAY not set (use xvfb-run)\n");
+    return 77;
+  }
+
+  expect(kage_api_init(&rt, 4096) == 0, "api_init");
+  kage_plugin_manager_init(&mgr, &rt.api);
+  expect(kage_plugin_register_static(&mgr, kage_plugin_entry) == KAGE_PLUGIN_OK,
+         "register");
+  rhi = rt.api.rhi;
+  expect(rhi != NULL, "rhi");
+
+  window = kage_window_create("kage_present_test", w, h);
+  if (window == NULL) {
+    fprintf(stderr, "SKIP: window create failed\n");
+    kage_plugin_manager_shutdown(&mgr);
+    kage_api_shutdown(&rt);
+    return 77;
+  }
+
+  desc.app_name = "present_test";
+  desc.enable_validation = 0u;
+  if (rhi->device_create(&desc, &device) != 0) {
+    fprintf(stderr, "SKIP: device_create failed\n");
+    kage_window_destroy(window);
+    kage_plugin_manager_shutdown(&mgr);
+    kage_api_shutdown(&rt);
+    return 77;
+  }
+
+  expect(rhi->swapchain_create(device, kage_window_raw(window), w, h, &sc) == 0,
+         "swapchain_create");
+  if (sc == NULL) {
+    rhi->device_destroy(device);
+    kage_window_destroy(window);
+    kage_plugin_manager_shutdown(&mgr);
+    kage_api_shutdown(&rt);
+    return g_failures != 0 ? 1 : 77;
+  }
+
+  clear.r = 0.2f;
+  clear.g = 0.4f;
+  clear.b = 0.8f;
+  clear.a = 1.0f;
+
+  for (frame = 0; frame < 3; ++frame) {
+    kage_rhi_cmd *cmd = NULL;
+    expect(kage_window_poll(window) == 1, "poll");
+    expect(rhi->cmd_begin(device, sc, &cmd) == 0, "cmd_begin");
+    expect(rhi->cmd_clear(cmd, &clear) == 0, "cmd_clear");
+    expect(rhi->cmd_end_submit(cmd) == 0, "cmd_end");
+    expect(rhi->swapchain_present(sc) == 0, "present");
+  }
+
+  rhi->swapchain_destroy(sc);
+  rhi->device_destroy(device);
+  kage_window_destroy(window);
+  kage_plugin_manager_shutdown(&mgr);
+  kage_api_shutdown(&rt);
+
+  if (g_failures != 0) {
+    fprintf(stderr, "%d failures\n", g_failures);
+    return 1;
+  }
+  printf("test_rhi_vulkan_present: ok\n");
+  return 0;
+}

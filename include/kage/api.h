@@ -8,6 +8,7 @@
 #include "kage/alloc.h"
 #include "kage/event.h"
 #include "kage/log.h"
+#include "kage/rhi/rhi.h"
 #include "kage/version.h"
 
 #include <stddef.h>
@@ -19,13 +20,16 @@ extern "C" {
 
 /**
  * Публичный фасад ядра для плагинов.
- * Указатели на функции и сервисы не меняются после kage_api_init (JPL №9).
+ * Указатели на функции и сервисы не меняются после kage_api_init (JPL №9),
+ * кроме однократной регистрации `rhi` RHI-плагином при init.
  */
 typedef struct kage_api {
   uint32_t abi_version;
   kage_arena *frame_arena;
   kage_log *log;
   kage_event_bus *bus;
+  /** Таблица RHI; NULL до регистрации бэкенда. Пишет только RHI-плагин. */
+  const kage_rhi_vtable *rhi;
 
   void *(*arena_alloc)(kage_arena *arena, size_t size, size_t align);
   void (*arena_reset)(kage_arena *arena);

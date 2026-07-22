@@ -1,9 +1,9 @@
 /**
  * @file rhi.h
- * @brief Черновик контракта Hybrid RHI (без реализации, этап 1).
+ * @brief Контракт Hybrid RHI (opaque handles + vtable).
  *
- * Фиксирует opaque handles и таблицу функций бэкенда.
- * Реализации (Vulkan / DX12 / Metal / WebGPU) — отдельные плагины.
+ * Реализации — отдельные плагины (null / Vulkan / WebGPU / …).
+ * Плагин регистрирует таблицу в `kage_api.rhi` при init.
  */
 #ifndef KAGE_RHI_H
 #define KAGE_RHI_H
@@ -28,6 +28,14 @@ typedef struct kage_rhi_device_desc {
   uint32_t enable_validation;
 } kage_rhi_device_desc;
 
+/** Цвет clear (линейный RGBA 0..1). */
+typedef struct kage_rhi_clear {
+  float r;
+  float g;
+  float b;
+  float a;
+} kage_rhi_clear;
+
 /**
  * Таблица функций бэкенда. Указатели задаются при init плагина и не меняются.
  */
@@ -40,8 +48,15 @@ typedef struct kage_rhi_vtable {
                           uint32_t width, uint32_t height,
                           kage_rhi_swapchain **out_swapchain);
   void (*swapchain_destroy)(kage_rhi_swapchain *swapchain);
+  int (*swapchain_present)(kage_rhi_swapchain *swapchain);
 
-  int (*cmd_begin)(kage_rhi_device *device, kage_rhi_cmd **out_cmd);
+  /**
+   * Начинает кадр. Для Vulkan `swapchain` обязателен; для null допускается
+   * NULL.
+   */
+  int (*cmd_begin)(kage_rhi_device *device, kage_rhi_swapchain *swapchain,
+                   kage_rhi_cmd **out_cmd);
+  int (*cmd_clear)(kage_rhi_cmd *cmd, const kage_rhi_clear *color);
   int (*cmd_end_submit)(kage_rhi_cmd *cmd);
 
   int (*buffer_create)(kage_rhi_device *device, size_t size, uint32_t usage,
