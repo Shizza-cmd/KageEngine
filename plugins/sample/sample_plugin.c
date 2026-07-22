@@ -59,7 +59,6 @@ static const kage_plugin_desc g_sample_desc = {
     .shutdown = sample_shutdown,
 };
 
-__attribute__((visibility("default"))) const kage_plugin_desc *
-kage_plugin_entry(void) {
+KAGE_PLUGIN_EXPORT const kage_plugin_desc *kage_plugin_entry(void) {
   return &g_sample_desc;
 }

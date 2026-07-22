@@ -24,6 +24,7 @@ int kage_api_init(kage_runtime *rt, size_t arena_bytes) {
   rt->api.frame_arena = &rt->frame_arena;
   rt->api.log = &rt->log;
   rt->api.bus = &rt->bus;
+  rt->api.rhi = NULL;
   rt->api.arena_alloc = kage_arena_alloc;
   rt->api.arena_reset = kage_arena_reset;
   rt->api.log_write = kage_log_write;

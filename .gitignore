@@ -5,5 +5,14 @@ compile_commands.json
 *.so
 .cache/
 .cursor/
+.claude/
+.aider*
+.codex/
+.continue/
+.windsurf/
+.gemini/
+CLAUDE.md
+AGENTS.md
 .compiler_fingerprint
-
+imgui.ini
+/tools/

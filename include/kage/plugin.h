@@ -1,6 +1,6 @@
 /**
  * @file plugin.h
- * @brief ABI загрузки плагинов (dlopen / static registry).
+ * @brief ABI загрузки плагинов (dlopen / LoadLibrary / static registry).
  */
 #ifndef KAGE_PLUGIN_H
 #define KAGE_PLUGIN_H
@@ -17,6 +17,13 @@ extern "C" {
 /** Максимум загруженных плагинов. */
 #define KAGE_PLUGIN_MAX 16u
 
+/** Экспорт символа entry из shared-плагина (.so / .dll). */
+#if defined(_WIN32)
+#define KAGE_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#define KAGE_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
 /**
  * Описание плагина. Экспортируется через kage_plugin_entry().
  */
@@ -28,12 +35,12 @@ typedef struct kage_plugin_desc {
   void (*shutdown)(void); /**< Финализация; может быть NULL. */
 } kage_plugin_desc;
 
-/** Тип entry-функции плагина (символ "kage_plugin_entry" в .so). */
+/** Тип entry-функции плагина (символ "kage_plugin_entry" в .so/.dll). */
 typedef const kage_plugin_desc *(*kage_plugin_entry_fn)(void);
 
 /** Запись загруженного плагина. */
 typedef struct kage_plugin_slot {
-  void *handle; /**< dlopen handle или NULL для static. */
+  void *handle; /**< dlopen/LoadLibrary handle или NULL для static. */
   const kage_plugin_desc *desc;
   int loaded;
 } kage_plugin_slot;
@@ -54,10 +61,10 @@ typedef struct kage_plugin_manager {
 void kage_plugin_manager_init(kage_plugin_manager *mgr, kage_api *api);
 
 /**
- * Загружает shared-плагин по пути (Linux: dlopen).
+ * Загружает shared-плагин по пути (Linux: dlopen, Windows: LoadLibrary).
  *
  * @param mgr Менеджер.
- * @param path Путь к .so.
+ * @param path Путь к .so / .dll.
  * @return 0 при успехе, отрицательный код ошибки.
  */
 int kage_plugin_load(kage_plugin_manager *mgr, const char *path);

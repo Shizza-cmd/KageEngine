@@ -60,9 +60,23 @@ static void test_unsubscribe(void) {
   expect(g_order_n == 1 && g_order[0] == 2, "only b called");
 }
 
+static void test_reuse_inactive_slot(void) {
+  kage_event_bus bus;
+  kage_event_bus_init(&bus);
+  g_order_n = 0;
+  int a = kage_event_subscribe(&bus, KAGE_EVENT_FRAME, on_a, NULL);
+  expect(a == 0, "first slot");
+  expect(kage_event_unsubscribe(&bus, a) == 0, "unsub");
+  int reused = kage_event_subscribe(&bus, KAGE_EVENT_FRAME, on_b, NULL);
+  expect(reused == 0, "reuses inactive index");
+  expect(kage_event_publish(&bus, KAGE_EVENT_FRAME, NULL) == 1, "one call");
+  expect(g_order_n == 1 && g_order[0] == 2, "b called");
+}
+
 int main(void) {
   test_order();
   test_unsubscribe();
+  test_reuse_inactive_slot();
   if (g_failures != 0) {
     fprintf(stderr, "%d failures\n", g_failures);
     return 1;

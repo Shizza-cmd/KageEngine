@@ -1,6 +1,6 @@
 /**
  * @file plugin.c
- * @brief Загрузка плагинов через dlopen и static registry.
+ * @brief Загрузка плагинов через dlopen / LoadLibrary и static registry.
  */
 
 #include "kage/plugin.h"
@@ -62,6 +62,17 @@ int kage_plugin_register_static(kage_plugin_manager *mgr,
   return activate_plugin(mgr, NULL, desc);
 }
 
+static void log_plugin_error(kage_plugin_manager *mgr, const char *prefix,
+                             const char *detail) {
+  if (mgr != NULL && mgr->api != NULL && mgr->api->log_write != NULL &&
+      mgr->api->log != NULL) {
+    mgr->api->log_write(mgr->api->log, KAGE_LOG_ERROR, "%s: %s", prefix,
+                        detail != NULL ? detail : "unknown");
+  } else {
+    fprintf(stderr, "%s: %s\n", prefix, detail != NULL ? detail : "unknown");
+  }
+}
+
 int kage_plugin_load(kage_plugin_manager *mgr, const char *path) {
   if (mgr == NULL || path == NULL) {
     return KAGE_PLUGIN_ERR_ARG;
@@ -71,13 +82,43 @@ int kage_plugin_load(kage_plugin_manager *mgr, const char *path) {
   }
 
 #if defined(_WIN32)
-  (void)path;
-  /* Этап 0: Windows LoadLibrary — заглушка. */
-  return KAGE_PLUGIN_ERR_OPEN;
+  HMODULE handle = LoadLibraryA(path);
+  if (handle == NULL) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "GetLastError=%lu",
+             (unsigned long)GetLastError());
+    log_plugin_error(mgr, "LoadLibrary failed", buf);
+    return KAGE_PLUGIN_ERR_OPEN;
+  }
+
+  union {
+    FARPROC proc;
+    kage_plugin_entry_fn fn;
+  } sym;
+  sym.proc = GetProcAddress(handle, "kage_plugin_entry");
+  if (sym.proc == NULL || sym.fn == NULL) {
+    log_plugin_error(mgr, "GetProcAddress failed", "kage_plugin_entry");
+    FreeLibrary(handle);
+    return KAGE_PLUGIN_ERR_SYMBOL;
+  }
+
+  const kage_plugin_desc *desc = sym.fn();
+  if (desc == NULL) {
+    FreeLibrary(handle);
+    return KAGE_PLUGIN_ERR_SYMBOL;
+  }
+
+  const int rc = activate_plugin(mgr, (void *)handle, desc);
+  if (rc != KAGE_PLUGIN_OK) {
+    FreeLibrary(handle);
+    return rc;
+  }
+  return KAGE_PLUGIN_OK;
 #else
   void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (handle == NULL) {
-    fprintf(stderr, "dlopen failed: %s\n", dlerror());
+    const char *dlerr = dlerror();
+    log_plugin_error(mgr, "dlopen failed", dlerr);
     return KAGE_PLUGIN_ERR_OPEN;
   }
 
@@ -91,7 +132,7 @@ int kage_plugin_load(kage_plugin_manager *mgr, const char *path) {
   sym.obj = dlsym(handle, "kage_plugin_entry");
   const char *err = dlerror();
   if (err != NULL || sym.fn == NULL) {
-    fprintf(stderr, "dlsym failed: %s\n", err != NULL ? err : "NULL entry");
+    log_plugin_error(mgr, "dlsym failed", err != NULL ? err : "NULL entry");
     dlclose(handle);
     return KAGE_PLUGIN_ERR_SYMBOL;
   }
@@ -134,11 +175,13 @@ void kage_plugin_manager_shutdown(kage_plugin_manager *mgr) {
     if (slot->desc != NULL && slot->desc->shutdown != NULL) {
       slot->desc->shutdown();
     }
-#if !defined(_WIN32)
     if (slot->handle != NULL) {
+#if defined(_WIN32)
+      FreeLibrary((HMODULE)slot->handle);
+#else
       dlclose(slot->handle);
-    }
 #endif
+    }
     slot->handle = NULL;
     slot->desc = NULL;
     slot->loaded = 0;

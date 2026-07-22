@@ -23,6 +23,18 @@ int kage_event_subscribe(kage_event_bus *bus, uint32_t event_id,
   KAGE_REQUIRE(fn != NULL);
   KAGE_REQUIRE(event_id != 0u);
 
+  /* Переиспользуем неактивный слот, чтобы count не рос навсегда. */
+  for (uint32_t i = 0u; i < bus->count && i < KAGE_EVENT_MAX_SUBSCRIBERS; ++i) {
+    if (!bus->subs[i].active) {
+      kage_event_sub *slot = &bus->subs[i];
+      slot->event_id = event_id;
+      slot->fn = fn;
+      slot->user_data = user_data;
+      slot->active = 1;
+      return (int)i;
+    }
+  }
+
   if (bus->count >= KAGE_EVENT_MAX_SUBSCRIBERS) {
     return -1;
   }
