@@ -89,9 +89,22 @@ void *kage_window_raw(kage_window *window) {
 }
 
 void kage_window_size(kage_window *window, uint32_t *out_w, uint32_t *out_h) {
-  if (window == NULL) {
+  int w = 0;
+  int h = 0;
+  if (window == NULL || window->sdl == NULL) {
     return;
   }
+  if (!SDL_GetWindowSize(window->sdl, &w, &h) || w <= 0 || h <= 0) {
+    if (out_w != NULL) {
+      *out_w = window->width;
+    }
+    if (out_h != NULL) {
+      *out_h = window->height;
+    }
+    return;
+  }
+  window->width = (uint32_t)w;
+  window->height = (uint32_t)h;
   if (out_w != NULL) {
     *out_w = window->width;
   }

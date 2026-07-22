@@ -53,6 +53,8 @@ typedef struct kage_rhi_vtable {
   /**
    * Начинает кадр. Для Vulkan `swapchain` обязателен; для null допускается
    * NULL.
+   *
+   * Returns: 0 — ok; 1 — try later (minimized / нет swapchain); -1 — ошибка.
    */
   int (*cmd_begin)(kage_rhi_device *device, kage_rhi_swapchain *swapchain,
                    kage_rhi_cmd **out_cmd);

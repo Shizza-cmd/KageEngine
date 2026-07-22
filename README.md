@@ -16,7 +16,7 @@ xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --wind
 
 Или: `make build && make test`.
 
-SDL3 подтягивается через CMake FetchContent (shared).
+SDL3: `find_package(SDL3)` или FetchContent (release-3.2.10), если пакета нет.
 
 ## CLI host
 

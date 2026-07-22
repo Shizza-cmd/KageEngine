@@ -77,7 +77,14 @@ int kage_plugin_load(kage_plugin_manager *mgr, const char *path) {
 #else
   void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (handle == NULL) {
-    fprintf(stderr, "dlopen failed: %s\n", dlerror());
+    const char *dlerr = dlerror();
+    if (mgr->api != NULL && mgr->api->log_write != NULL &&
+        mgr->api->log != NULL) {
+      mgr->api->log_write(mgr->api->log, KAGE_LOG_ERROR, "dlopen failed: %s",
+                          dlerr != NULL ? dlerr : "unknown");
+    } else {
+      fprintf(stderr, "dlopen failed: %s\n", dlerr != NULL ? dlerr : "unknown");
+    }
     return KAGE_PLUGIN_ERR_OPEN;
   }
 
@@ -91,7 +98,14 @@ int kage_plugin_load(kage_plugin_manager *mgr, const char *path) {
   sym.obj = dlsym(handle, "kage_plugin_entry");
   const char *err = dlerror();
   if (err != NULL || sym.fn == NULL) {
-    fprintf(stderr, "dlsym failed: %s\n", err != NULL ? err : "NULL entry");
+    const char *msg = err != NULL ? err : "NULL entry";
+    if (mgr->api != NULL && mgr->api->log_write != NULL &&
+        mgr->api->log != NULL) {
+      mgr->api->log_write(mgr->api->log, KAGE_LOG_ERROR, "dlsym failed: %s",
+                          msg);
+    } else {
+      fprintf(stderr, "dlsym failed: %s\n", msg);
+    }
     dlclose(handle);
     return KAGE_PLUGIN_ERR_SYMBOL;
   }

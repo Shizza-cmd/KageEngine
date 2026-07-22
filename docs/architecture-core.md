@@ -20,11 +20,11 @@ xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --wind
 
 1. `kage_api_init` — arena, log, bus; `api.rhi = NULL`.
 2. `kage_plugin_load` — RHI-плагин пишет `api.rhi`.
-3. SDL3-окно → `device_create` → `swapchain_create(SDL_Window*)`.
+3. SDL3-окно → `device_create` (instance extensions через `SDL_Vulkan_GetInstanceExtensions`) → `swapchain_create(SDL_Window*)`.
 4. Кадр: poll → `cmd_begin(sc)` → `cmd_clear` → `cmd_end_submit` → `swapchain_present` → tick → `EVENT_FRAME`.
 5. Destroy swapchain/device → shutdown плагинов → `kage_api_shutdown`.
 
-Без `--window`: device-only smoke (Vulkan отклоняет `cmd_begin` без swapchain — это ожидаемо).
+Без `--window`: **device-only smoke** — host создаёт device и не вызывает `cmd_*` / present.
 
 ## ABI плагина
 
@@ -53,15 +53,17 @@ xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --wind
 
 | Вызов | Поведение |
 |-------|-----------|
-| `cmd_begin(device, swapchain, …)` | Vulkan: `swapchain` обязателен; null: допускается NULL |
+| `cmd_begin(device, swapchain, …)` | `0` ok; `1` try later (minimize / нет swapchain); `-1` ошибка. Vulkan: `swapchain` обязателен; null: допускается NULL |
 | `cmd_clear(cmd, color)` | Clear; `color == NULL` → ошибка |
-| `cmd_end_submit` | Submit |
-| `swapchain_present` | Present |
+| `cmd_end_submit` | Vulkan: clear обязателен; `ResetFences` сразу перед Submit |
+| `swapchain_present` | Present; `OUT_OF_DATE`/`SUBOPTIMAL` → recreate (surface сохраняется); extent 0 → soft-ok |
 
 | Плагин | Описание |
 |--------|----------|
 | `kage_rhi_null` | Заглушка для CI |
 | `kage_rhi_vulkan` | Clear color + present (SDL surface) |
+
+Vulkan: mid-frame fail после acquire → hard reset (WaitIdle, sync+images заново, surface жив). `OUT_OF_DATE` → soft recreate (только images). Instance extensions — только из SDL, если video уже инициализирован.
 
 `buffer_*` / `texture_*` / `pipeline_*` в Vulkan — stub `-1`.
 
@@ -84,7 +86,7 @@ xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --wind
 | Нет `libvulkan` / CMake skip plugin | `apt install libvulkan-dev`, `KAGE_WITH_VULKAN=ON` |
 | `--validation` падает | `apt install vulkan-validationlayers` |
 | Нет окна / DISPLAY | `xvfb-run -a ./build/kage_host … --window` |
-| `SDL3.so` not found | Собирать из `build/` или выставить `LD_LIBRARY_PATH=build/_deps/sdl3-build` |
+| `SDL3.so` not found | Системный SDL3 или `LD_LIBRARY_PATH=build/_deps/sdl3-build` |
 
 ## См. также
 

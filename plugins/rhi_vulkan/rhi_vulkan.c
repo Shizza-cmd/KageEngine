@@ -20,6 +20,8 @@
 #define KAGE_VK_MAX_DEVICES 16u
 #define KAGE_VK_MAX_QUEUE_FAMILIES 32u
 
+#define KAGE_VK_OK(r) ((r) == VK_SUCCESS || (r) == VK_INCOMPLETE)
+
 static kage_api *g_api;
 static int g_device_alive;
 
@@ -34,9 +36,13 @@ struct kage_rhi_device {
 
 struct kage_rhi_swapchain {
   kage_rhi_device *device;
+  SDL_Window *window;
+  uint32_t width;
+  uint32_t height;
   VkSurfaceKHR surface;
   VkSwapchainKHR swapchain;
   VkFormat format;
+  VkColorSpaceKHR color_space;
   VkExtent2D extent;
   uint32_t image_count;
   VkImage images[KAGE_VK_MAX_IMAGES];
@@ -84,40 +90,19 @@ static int has_layer(const char *name) {
   uint32_t count = 0u;
   VkLayerProperties layers[KAGE_VK_MAX_LAYERS];
   uint32_t i;
-  if (vkEnumerateInstanceLayerProperties(&count, NULL) != VK_SUCCESS) {
+  VkResult result = vkEnumerateInstanceLayerProperties(&count, NULL);
+  if (result != VK_SUCCESS) {
     return 0;
   }
   if (count > KAGE_VK_MAX_LAYERS) {
     count = KAGE_VK_MAX_LAYERS;
   }
-  if (vkEnumerateInstanceLayerProperties(&count, layers) != VK_SUCCESS) {
+  result = vkEnumerateInstanceLayerProperties(&count, layers);
+  if (!KAGE_VK_OK(result)) {
     return 0;
   }
   for (i = 0u; i < count; ++i) {
     if (strcmp(layers[i].layerName, name) == 0) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static int has_instance_ext(const char *name) {
-  uint32_t count = 0u;
-  VkExtensionProperties exts[KAGE_VK_MAX_EXTS];
-  uint32_t i;
-  if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) !=
-      VK_SUCCESS) {
-    return 0;
-  }
-  if (count > KAGE_VK_MAX_EXTS) {
-    count = KAGE_VK_MAX_EXTS;
-  }
-  if (vkEnumerateInstanceExtensionProperties(NULL, &count, exts) !=
-      VK_SUCCESS) {
-    return 0;
-  }
-  for (i = 0u; i < count; ++i) {
-    if (strcmp(exts[i].extensionName, name) == 0) {
       return 1;
     }
   }
@@ -145,54 +130,60 @@ static int pick_queue_family(VkPhysicalDevice phys, uint32_t *out_family) {
   return -1;
 }
 
-static int vk_device_create(const kage_rhi_device_desc *desc,
-                            kage_rhi_device **out_device) {
+static VkCompositeAlphaFlagBitsKHR
+pick_composite_alpha(VkCompositeAlphaFlagsKHR supported) {
+  const VkCompositeAlphaFlagBitsKHR prefer[] = {
+      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+      VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+  };
+  uint32_t i;
+  for (i = 0u; i < (uint32_t)(sizeof(prefer) / sizeof(prefer[0])); ++i) {
+    if ((supported & prefer[i]) != 0u) {
+      return prefer[i];
+    }
+  }
+  return (VkCompositeAlphaFlagBitsKHR)0;
+}
+
+static void image_barrier(VkCommandBuffer cmd, VkImage image,
+                          VkImageLayout old_layout, VkImageLayout new_layout,
+                          VkAccessFlags src_access, VkAccessFlags dst_access,
+                          VkPipelineStageFlags src_stage,
+                          VkPipelineStageFlags dst_stage) {
+  VkImageMemoryBarrier barrier;
+  memset(&barrier, 0, sizeof(barrier));
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.oldLayout = old_layout;
+  barrier.newLayout = new_layout;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = image;
+  barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  barrier.subresourceRange.levelCount = 1u;
+  barrier.subresourceRange.layerCount = 1u;
+  barrier.srcAccessMask = src_access;
+  barrier.dstAccessMask = dst_access;
+  vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0u, 0u, NULL, 0u, NULL, 1u,
+                       &barrier);
+}
+
+static int create_instance(const kage_rhi_device_desc *desc,
+                           const char *const *layers, uint32_t layer_count) {
   VkApplicationInfo app_info;
   VkInstanceCreateInfo inst_info;
-  const char *layers[1];
-  uint32_t layer_count = 0u;
-  const char *exts[KAGE_VK_MAX_EXTS];
-  uint32_t ext_count = 0u;
-  VkPhysicalDevice physicals[KAGE_VK_MAX_DEVICES];
-  uint32_t phys_count = 0u;
-  float queue_priority = 1.0f;
-  VkDeviceQueueCreateInfo queue_info;
-  VkDeviceCreateInfo device_info;
-  const char *device_exts[1];
-  uint32_t family = 0u;
+  const char *const *sdl_exts = NULL;
+  uint32_t sdl_ext_count = 0u;
   VkResult result;
-  uint32_t i;
 
-  if (desc == NULL || out_device == NULL || g_device_alive) {
-    return -1;
-  }
-  memset(&g_device, 0, sizeof(g_device));
-
-  if (desc->enable_validation != 0u) {
-    if (!has_layer("VK_LAYER_KHRONOS_validation")) {
-      vk_log_error("validation layer requested but missing",
-                   VK_ERROR_LAYER_NOT_PRESENT);
+  if (SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
+    sdl_exts =
+        (const char *const *)SDL_Vulkan_GetInstanceExtensions(&sdl_ext_count);
+    if (sdl_exts == NULL) {
+      vk_log_error("SDL_Vulkan_GetInstanceExtensions",
+                   VK_ERROR_INITIALIZATION_FAILED);
       return -1;
-    }
-    layers[0] = "VK_LAYER_KHRONOS_validation";
-    layer_count = 1u;
-    g_device.validation_enabled = 1;
-  }
-
-  {
-    static const char *const want_exts[] = {
-        "VK_KHR_surface",
-        "VK_KHR_xlib_surface",
-        "VK_KHR_xcb_surface",
-        "VK_KHR_wayland_surface",
-    };
-    uint32_t wi;
-    for (wi = 0u; wi < (uint32_t)(sizeof(want_exts) / sizeof(want_exts[0])) &&
-                  ext_count < KAGE_VK_MAX_EXTS;
-         ++wi) {
-      if (has_instance_ext(want_exts[wi])) {
-        exts[ext_count++] = want_exts[wi];
-      }
     }
   }
 
@@ -209,20 +200,26 @@ static int vk_device_create(const kage_rhi_device_desc *desc,
   inst_info.pApplicationInfo = &app_info;
   inst_info.enabledLayerCount = layer_count;
   inst_info.ppEnabledLayerNames = layer_count > 0u ? layers : NULL;
-  inst_info.enabledExtensionCount = ext_count;
-  inst_info.ppEnabledExtensionNames = ext_count > 0u ? exts : NULL;
+  inst_info.enabledExtensionCount = sdl_ext_count;
+  inst_info.ppEnabledExtensionNames = sdl_ext_count > 0u ? sdl_exts : NULL;
 
   result = vkCreateInstance(&inst_info, NULL, &g_device.instance);
   if (result != VK_SUCCESS) {
     vk_log_error("vkCreateInstance", result);
     return -1;
   }
+  return 0;
+}
 
-  result = vkEnumeratePhysicalDevices(g_device.instance, &phys_count, NULL);
+static int pick_physical_device(void) {
+  VkPhysicalDevice physicals[KAGE_VK_MAX_DEVICES];
+  uint32_t phys_count = 0u;
+  uint32_t family = 0u;
+  uint32_t i;
+  VkResult result =
+      vkEnumeratePhysicalDevices(g_device.instance, &phys_count, NULL);
   if (result != VK_SUCCESS || phys_count == 0u) {
     vk_log_error("no physical devices", result);
-    vkDestroyInstance(g_device.instance, NULL);
-    memset(&g_device, 0, sizeof(g_device));
     return -1;
   }
   if (phys_count > KAGE_VK_MAX_DEVICES) {
@@ -230,27 +227,29 @@ static int vk_device_create(const kage_rhi_device_desc *desc,
   }
   result =
       vkEnumeratePhysicalDevices(g_device.instance, &phys_count, physicals);
-  if (result != VK_SUCCESS) {
+  if (!KAGE_VK_OK(result)) {
     vk_log_error("vkEnumeratePhysicalDevices", result);
-    vkDestroyInstance(g_device.instance, NULL);
-    memset(&g_device, 0, sizeof(g_device));
     return -1;
   }
-
   g_device.physical = VK_NULL_HANDLE;
   for (i = 0u; i < phys_count; ++i) {
     if (pick_queue_family(physicals[i], &family) == 0) {
       g_device.physical = physicals[i];
       g_device.queue_family = family;
-      break;
+      return 0;
     }
   }
-  if (g_device.physical == VK_NULL_HANDLE) {
-    vk_log_error("no graphics queue family", VK_ERROR_INITIALIZATION_FAILED);
-    vkDestroyInstance(g_device.instance, NULL);
-    memset(&g_device, 0, sizeof(g_device));
-    return -1;
-  }
+  vk_log_error("no graphics queue family", VK_ERROR_INITIALIZATION_FAILED);
+  return -1;
+}
+
+static int create_logical_device(const char *const *layers,
+                                 uint32_t layer_count) {
+  float queue_priority = 1.0f;
+  VkDeviceQueueCreateInfo queue_info;
+  VkDeviceCreateInfo device_info;
+  const char *device_exts[1];
+  VkResult result;
 
   memset(&queue_info, 0, sizeof(queue_info));
   queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -274,12 +273,47 @@ static int vk_device_create(const kage_rhi_device_desc *desc,
       vkCreateDevice(g_device.physical, &device_info, NULL, &g_device.device);
   if (result != VK_SUCCESS) {
     vk_log_error("vkCreateDevice", result);
+    return -1;
+  }
+  vkGetDeviceQueue(g_device.device, g_device.queue_family, 0u, &g_device.queue);
+  return 0;
+}
+
+static int vk_device_create(const kage_rhi_device_desc *desc,
+                            kage_rhi_device **out_device) {
+  const char *layers[1];
+  uint32_t layer_count = 0u;
+
+  if (desc == NULL || out_device == NULL || g_device_alive) {
+    return -1;
+  }
+  memset(&g_device, 0, sizeof(g_device));
+
+  if (desc->enable_validation != 0u) {
+    if (!has_layer("VK_LAYER_KHRONOS_validation")) {
+      vk_log_error("validation layer requested but missing",
+                   VK_ERROR_LAYER_NOT_PRESENT);
+      return -1;
+    }
+    layers[0] = "VK_LAYER_KHRONOS_validation";
+    layer_count = 1u;
+    g_device.validation_enabled = 1;
+  }
+
+  if (create_instance(desc, layers, layer_count) != 0) {
+    return -1;
+  }
+  if (pick_physical_device() != 0) {
+    vkDestroyInstance(g_device.instance, NULL);
+    memset(&g_device, 0, sizeof(g_device));
+    return -1;
+  }
+  if (create_logical_device(layers, layer_count) != 0) {
     vkDestroyInstance(g_device.instance, NULL);
     memset(&g_device, 0, sizeof(g_device));
     return -1;
   }
 
-  vkGetDeviceQueue(g_device.device, g_device.queue_family, 0u, &g_device.queue);
   g_device_alive = 1;
   *out_device = &g_device;
   if (g_api != NULL && g_api->log_write != NULL && g_api->log != NULL) {
@@ -288,7 +322,8 @@ static int vk_device_create(const kage_rhi_device_desc *desc,
   return 0;
 }
 
-static void destroy_swapchain_resources(kage_rhi_swapchain *sc) {
+static void destroy_swapchain_chain(kage_rhi_swapchain *sc,
+                                    int destroy_surface) {
   uint32_t i;
   if (sc == NULL || sc->device == NULL ||
       sc->device->device == VK_NULL_HANDLE) {
@@ -323,12 +358,16 @@ static void destroy_swapchain_resources(kage_rhi_swapchain *sc) {
     vkDestroySwapchainKHR(sc->device->device, sc->swapchain, NULL);
     sc->swapchain = VK_NULL_HANDLE;
   }
-  if (sc->surface != VK_NULL_HANDLE) {
+  if (destroy_surface && sc->surface != VK_NULL_HANDLE) {
     vkDestroySurfaceKHR(sc->device->instance, sc->surface, NULL);
     sc->surface = VK_NULL_HANDLE;
   }
   sc->image_count = 0u;
   sc->acquired = 0;
+}
+
+static void destroy_swapchain_resources(kage_rhi_swapchain *sc) {
+  destroy_swapchain_chain(sc, 1);
 }
 
 static void vk_device_destroy(kage_rhi_device *device) {
@@ -356,16 +395,16 @@ static int choose_surface_format(VkPhysicalDevice phys, VkSurfaceKHR surface,
   uint32_t count = 0u;
   VkSurfaceFormatKHR formats[16];
   uint32_t i;
-  if (vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &count, NULL) !=
-          VK_SUCCESS ||
-      count == 0u) {
+  VkResult result =
+      vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &count, NULL);
+  if (result != VK_SUCCESS || count == 0u) {
     return -1;
   }
   if (count > 16u) {
     count = 16u;
   }
-  if (vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &count, formats) !=
-      VK_SUCCESS) {
+  result = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &count, formats);
+  if (!KAGE_VK_OK(result)) {
     return -1;
   }
   for (i = 0u; i < count; ++i) {
@@ -379,20 +418,266 @@ static int choose_surface_format(VkPhysicalDevice phys, VkSurfaceKHR surface,
   return 0;
 }
 
+static int create_swapchain_images(kage_rhi_swapchain *sc) {
+  uint32_t i;
+  VkResult result = vkGetSwapchainImagesKHR(sc->device->device, sc->swapchain,
+                                            &sc->image_count, NULL);
+  if (result != VK_SUCCESS || sc->image_count == 0u) {
+    vk_log_error("get swapchain images", result);
+    return -1;
+  }
+  if (sc->image_count > KAGE_VK_MAX_IMAGES) {
+    vk_log_error("swapchain image count exceeds KAGE_VK_MAX_IMAGES",
+                 VK_ERROR_INITIALIZATION_FAILED);
+    return -1;
+  }
+  result = vkGetSwapchainImagesKHR(sc->device->device, sc->swapchain,
+                                   &sc->image_count, sc->images);
+  if (!KAGE_VK_OK(result)) {
+    vk_log_error("get swapchain images data", result);
+    return -1;
+  }
+  for (i = 0u; i < sc->image_count; ++i) {
+    VkImageViewCreateInfo view_info;
+    memset(&view_info, 0, sizeof(view_info));
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = sc->images[i];
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = sc->format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.levelCount = 1u;
+    view_info.subresourceRange.layerCount = 1u;
+    result =
+        vkCreateImageView(sc->device->device, &view_info, NULL, &sc->views[i]);
+    if (result != VK_SUCCESS) {
+      uint32_t j;
+      vk_log_error("vkCreateImageView", result);
+      for (j = 0u; j < i; ++j) {
+        vkDestroyImageView(sc->device->device, sc->views[j], NULL);
+        sc->views[j] = VK_NULL_HANDLE;
+      }
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int create_frame_sync(kage_rhi_swapchain *sc) {
+  VkCommandPoolCreateInfo pool_info;
+  VkCommandBufferAllocateInfo alloc_info;
+  VkSemaphoreCreateInfo sem_info;
+  VkFenceCreateInfo fence_info;
+  uint32_t i;
+  VkResult result;
+
+  memset(&pool_info, 0, sizeof(pool_info));
+  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pool_info.queueFamilyIndex = sc->device->queue_family;
+  result =
+      vkCreateCommandPool(sc->device->device, &pool_info, NULL, &sc->cmd_pool);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkCreateCommandPool", result);
+    return -1;
+  }
+
+  memset(&alloc_info, 0, sizeof(alloc_info));
+  alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  alloc_info.commandPool = sc->cmd_pool;
+  alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc_info.commandBufferCount = KAGE_VK_FRAMES;
+  result = vkAllocateCommandBuffers(sc->device->device, &alloc_info, sc->cmds);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkAllocateCommandBuffers", result);
+    return -1;
+  }
+
+  memset(&sem_info, 0, sizeof(sem_info));
+  sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  memset(&fence_info, 0, sizeof(fence_info));
+  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+  for (i = 0u; i < KAGE_VK_FRAMES; ++i) {
+    if (vkCreateSemaphore(sc->device->device, &sem_info, NULL,
+                          &sc->image_available[i]) != VK_SUCCESS ||
+        vkCreateSemaphore(sc->device->device, &sem_info, NULL,
+                          &sc->render_finished[i]) != VK_SUCCESS ||
+        vkCreateFence(sc->device->device, &fence_info, NULL,
+                      &sc->in_flight[i]) != VK_SUCCESS) {
+      vk_log_error("create sync objects", VK_ERROR_INITIALIZATION_FAILED);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int query_swapchain_extent(kage_rhi_swapchain *sc, VkExtent2D *out,
+                                  VkSurfaceCapabilitiesKHR *out_caps) {
+  VkSurfaceCapabilitiesKHR caps;
+  VkResult result;
+
+  if (sc == NULL || sc->device == NULL || out == NULL) {
+    return -1;
+  }
+  result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(sc->device->physical,
+                                                     sc->surface, &caps);
+  if (result != VK_SUCCESS) {
+    vk_log_error("surface capabilities", result);
+    return -1;
+  }
+  if (caps.currentExtent.width != UINT32_MAX) {
+    *out = caps.currentExtent;
+  } else {
+    out->width = sc->width;
+    out->height = sc->height;
+  }
+  if (out_caps != NULL) {
+    *out_caps = caps;
+  }
+  return 0;
+}
+
+static void destroy_swapchain_images_only(kage_rhi_swapchain *sc) {
+  uint32_t i;
+  if (sc == NULL || sc->device == NULL ||
+      sc->device->device == VK_NULL_HANDLE) {
+    return;
+  }
+  for (i = 0u; i < sc->image_count && i < KAGE_VK_MAX_IMAGES; ++i) {
+    if (sc->views[i] != VK_NULL_HANDLE) {
+      vkDestroyImageView(sc->device->device, sc->views[i], NULL);
+      sc->views[i] = VK_NULL_HANDLE;
+    }
+  }
+  if (sc->swapchain != VK_NULL_HANDLE) {
+    vkDestroySwapchainKHR(sc->device->device, sc->swapchain, NULL);
+    sc->swapchain = VK_NULL_HANDLE;
+  }
+  sc->image_count = 0u;
+  sc->acquired = 0;
+}
+
+static int create_swapchain_objects(kage_rhi_swapchain *sc) {
+  VkSurfaceCapabilitiesKHR caps;
+  VkSurfaceFormatKHR format;
+  VkSwapchainCreateInfoKHR sc_info;
+  VkCompositeAlphaFlagBitsKHR composite;
+  uint32_t image_count = 0u;
+  VkResult result;
+
+  if (choose_surface_format(sc->device->physical, sc->surface, &format) != 0) {
+    vk_log_error("no surface format", VK_ERROR_INITIALIZATION_FAILED);
+    return -1;
+  }
+  sc->format = format.format;
+  sc->color_space = format.colorSpace;
+
+  if (query_swapchain_extent(sc, &sc->extent, &caps) != 0) {
+    return -1;
+  }
+  if (sc->extent.width == 0u || sc->extent.height == 0u) {
+    vk_log_error("swapchain extent is zero", VK_ERROR_INITIALIZATION_FAILED);
+    return -1;
+  }
+
+  composite = pick_composite_alpha(caps.supportedCompositeAlpha);
+  if (composite == 0) {
+    vk_log_error("no composite alpha", VK_ERROR_INITIALIZATION_FAILED);
+    return -1;
+  }
+
+  image_count = caps.minImageCount + 1u;
+  if (caps.maxImageCount > 0u && image_count > caps.maxImageCount) {
+    image_count = caps.maxImageCount;
+  }
+  if (image_count > KAGE_VK_MAX_IMAGES) {
+    image_count = KAGE_VK_MAX_IMAGES;
+  }
+
+  memset(&sc_info, 0, sizeof(sc_info));
+  sc_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+  sc_info.surface = sc->surface;
+  sc_info.minImageCount = image_count;
+  sc_info.imageFormat = sc->format;
+  sc_info.imageColorSpace = sc->color_space;
+  sc_info.imageExtent = sc->extent;
+  sc_info.imageArrayLayers = 1u;
+  sc_info.imageUsage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  sc_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  sc_info.preTransform = caps.currentTransform;
+  sc_info.compositeAlpha = composite;
+  sc_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+  sc_info.clipped = VK_TRUE;
+  sc_info.oldSwapchain = VK_NULL_HANDLE;
+
+  result =
+      vkCreateSwapchainKHR(sc->device->device, &sc_info, NULL, &sc->swapchain);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkCreateSwapchainKHR", result);
+    return -1;
+  }
+  if (create_swapchain_images(sc) != 0) {
+    destroy_swapchain_images_only(sc);
+    return -1;
+  }
+  return 0;
+}
+
+/**
+ * Пересоздание swapchain. Surface всегда сохраняется.
+ * hard=1 — после acquire с «живым» binary-semaphore: сносим sync и создаём заново.
+ * hard=0 — OUT_OF_DATE / minimize: семафоры в валидном состоянии, только images.
+ * Returns: 0 ok, 1 deferred (extent 0), -1 error (состояние чистое: swapchain NULL).
+ */
+static int recreate_swapchain(kage_rhi_swapchain *sc, int hard) {
+  VkExtent2D extent;
+  if (sc == NULL || sc->device == NULL || sc->surface == VK_NULL_HANDLE) {
+    return -1;
+  }
+  memset(&g_cmd, 0, sizeof(g_cmd));
+  sc->acquired = 0;
+
+  if (hard) {
+    destroy_swapchain_chain(sc, 0);
+  } else {
+    vkDeviceWaitIdle(sc->device->device);
+    destroy_swapchain_images_only(sc);
+  }
+
+  if (query_swapchain_extent(sc, &extent, NULL) != 0) {
+    return -1;
+  }
+  if (extent.width == 0u || extent.height == 0u) {
+    return 1;
+  }
+  sc->extent = extent;
+  sc->width = extent.width;
+  sc->height = extent.height;
+
+  if (hard || sc->cmd_pool == VK_NULL_HANDLE) {
+    if (create_frame_sync(sc) != 0) {
+      destroy_swapchain_chain(sc, 0);
+      return -1;
+    }
+  }
+  if (create_swapchain_objects(sc) != 0) {
+    destroy_swapchain_images_only(sc);
+    return -1;
+  }
+  return 0;
+}
+
+/** Сброс после неудачного кадра с уже acquired image. */
+static void reset_after_acquire(kage_rhi_swapchain *sc) {
+  (void)recreate_swapchain(sc, 1);
+}
+
 static int vk_swapchain_create(kage_rhi_device *device, void *window_handle,
                                uint32_t width, uint32_t height,
                                kage_rhi_swapchain **out_swapchain) {
   SDL_Window *sdl_window;
   VkBool32 present_support = VK_FALSE;
-  VkSurfaceCapabilitiesKHR caps;
-  VkSurfaceFormatKHR format;
-  VkSwapchainCreateInfoKHR sc_info;
-  VkCommandPoolCreateInfo pool_info;
-  VkCommandBufferAllocateInfo alloc_info;
-  VkSemaphoreCreateInfo sem_info;
-  VkFenceCreateInfo fence_info;
-  uint32_t image_count = 0u;
-  uint32_t i;
   VkResult result;
 
   if (device == NULL || device != &g_device || !g_device_alive ||
@@ -404,6 +689,9 @@ static int vk_swapchain_create(kage_rhi_device *device, void *window_handle,
   sdl_window = (SDL_Window *)window_handle;
   memset(&g_swapchain, 0, sizeof(g_swapchain));
   g_swapchain.device = device;
+  g_swapchain.window = sdl_window;
+  g_swapchain.width = width;
+  g_swapchain.height = height;
   g_swapchain.extent.width = width;
   g_swapchain.extent.height = height;
 
@@ -424,146 +712,11 @@ static int vk_swapchain_create(kage_rhi_device *device, void *window_handle,
     return -1;
   }
 
-  if (choose_surface_format(device->physical, g_swapchain.surface, &format) !=
-      0) {
-    vk_log_error("no surface format", VK_ERROR_INITIALIZATION_FAILED);
+  if (create_swapchain_objects(&g_swapchain) != 0 ||
+      create_frame_sync(&g_swapchain) != 0) {
     destroy_swapchain_resources(&g_swapchain);
     memset(&g_swapchain, 0, sizeof(g_swapchain));
     return -1;
-  }
-  g_swapchain.format = format.format;
-
-  result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-      device->physical, g_swapchain.surface, &caps);
-  if (result != VK_SUCCESS) {
-    vk_log_error("surface capabilities", result);
-    destroy_swapchain_resources(&g_swapchain);
-    memset(&g_swapchain, 0, sizeof(g_swapchain));
-    return -1;
-  }
-
-  if (caps.currentExtent.width != UINT32_MAX) {
-    g_swapchain.extent = caps.currentExtent;
-  }
-
-  image_count = caps.minImageCount + 1u;
-  if (caps.maxImageCount > 0u && image_count > caps.maxImageCount) {
-    image_count = caps.maxImageCount;
-  }
-  if (image_count > KAGE_VK_MAX_IMAGES) {
-    image_count = KAGE_VK_MAX_IMAGES;
-  }
-
-  memset(&sc_info, 0, sizeof(sc_info));
-  sc_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-  sc_info.surface = g_swapchain.surface;
-  sc_info.minImageCount = image_count;
-  sc_info.imageFormat = g_swapchain.format;
-  sc_info.imageColorSpace = format.colorSpace;
-  sc_info.imageExtent = g_swapchain.extent;
-  sc_info.imageArrayLayers = 1u;
-  sc_info.imageUsage =
-      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  sc_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  sc_info.preTransform = caps.currentTransform;
-  sc_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-  sc_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-  sc_info.clipped = VK_TRUE;
-
-  result = vkCreateSwapchainKHR(device->device, &sc_info, NULL,
-                                &g_swapchain.swapchain);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkCreateSwapchainKHR", result);
-    destroy_swapchain_resources(&g_swapchain);
-    memset(&g_swapchain, 0, sizeof(g_swapchain));
-    return -1;
-  }
-
-  result = vkGetSwapchainImagesKHR(device->device, g_swapchain.swapchain,
-                                   &g_swapchain.image_count, NULL);
-  if (result != VK_SUCCESS || g_swapchain.image_count == 0u) {
-    vk_log_error("get swapchain images", result);
-    destroy_swapchain_resources(&g_swapchain);
-    memset(&g_swapchain, 0, sizeof(g_swapchain));
-    return -1;
-  }
-  if (g_swapchain.image_count > KAGE_VK_MAX_IMAGES) {
-    g_swapchain.image_count = KAGE_VK_MAX_IMAGES;
-  }
-  result =
-      vkGetSwapchainImagesKHR(device->device, g_swapchain.swapchain,
-                              &g_swapchain.image_count, g_swapchain.images);
-  if (result != VK_SUCCESS) {
-    vk_log_error("get swapchain images data", result);
-    destroy_swapchain_resources(&g_swapchain);
-    memset(&g_swapchain, 0, sizeof(g_swapchain));
-    return -1;
-  }
-
-  for (i = 0u; i < g_swapchain.image_count; ++i) {
-    VkImageViewCreateInfo view_info;
-    memset(&view_info, 0, sizeof(view_info));
-    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view_info.image = g_swapchain.images[i];
-    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view_info.format = g_swapchain.format;
-    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    view_info.subresourceRange.levelCount = 1u;
-    view_info.subresourceRange.layerCount = 1u;
-    result = vkCreateImageView(device->device, &view_info, NULL,
-                               &g_swapchain.views[i]);
-    if (result != VK_SUCCESS) {
-      vk_log_error("vkCreateImageView", result);
-      destroy_swapchain_resources(&g_swapchain);
-      memset(&g_swapchain, 0, sizeof(g_swapchain));
-      return -1;
-    }
-  }
-
-  memset(&pool_info, 0, sizeof(pool_info));
-  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-  pool_info.queueFamilyIndex = device->queue_family;
-  result = vkCreateCommandPool(device->device, &pool_info, NULL,
-                               &g_swapchain.cmd_pool);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkCreateCommandPool", result);
-    destroy_swapchain_resources(&g_swapchain);
-    memset(&g_swapchain, 0, sizeof(g_swapchain));
-    return -1;
-  }
-
-  memset(&alloc_info, 0, sizeof(alloc_info));
-  alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  alloc_info.commandPool = g_swapchain.cmd_pool;
-  alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  alloc_info.commandBufferCount = KAGE_VK_FRAMES;
-  result =
-      vkAllocateCommandBuffers(device->device, &alloc_info, g_swapchain.cmds);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkAllocateCommandBuffers", result);
-    destroy_swapchain_resources(&g_swapchain);
-    memset(&g_swapchain, 0, sizeof(g_swapchain));
-    return -1;
-  }
-
-  memset(&sem_info, 0, sizeof(sem_info));
-  sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  memset(&fence_info, 0, sizeof(fence_info));
-  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-  fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-  for (i = 0u; i < KAGE_VK_FRAMES; ++i) {
-    if (vkCreateSemaphore(device->device, &sem_info, NULL,
-                          &g_swapchain.image_available[i]) != VK_SUCCESS ||
-        vkCreateSemaphore(device->device, &sem_info, NULL,
-                          &g_swapchain.render_finished[i]) != VK_SUCCESS ||
-        vkCreateFence(device->device, &fence_info, NULL,
-                      &g_swapchain.in_flight[i]) != VK_SUCCESS) {
-      vk_log_error("create sync objects", VK_ERROR_INITIALIZATION_FAILED);
-      destroy_swapchain_resources(&g_swapchain);
-      memset(&g_swapchain, 0, sizeof(g_swapchain));
-      return -1;
-    }
   }
 
   *out_swapchain = &g_swapchain;
@@ -579,33 +732,69 @@ static void vk_swapchain_destroy(kage_rhi_swapchain *swapchain) {
   memset(&g_cmd, 0, sizeof(g_cmd));
 }
 
-static void image_barrier(VkCommandBuffer cmd, VkImage image,
-                          VkImageLayout old_layout, VkImageLayout new_layout,
-                          VkAccessFlags src_access, VkAccessFlags dst_access,
-                          VkPipelineStageFlags src_stage,
-                          VkPipelineStageFlags dst_stage) {
-  VkImageMemoryBarrier barrier;
-  memset(&barrier, 0, sizeof(barrier));
-  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  barrier.oldLayout = old_layout;
-  barrier.newLayout = new_layout;
-  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.image = image;
-  barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-  barrier.subresourceRange.levelCount = 1u;
-  barrier.subresourceRange.layerCount = 1u;
-  barrier.srcAccessMask = src_access;
-  barrier.dstAccessMask = dst_access;
-  vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0u, 0u, NULL, 0u, NULL, 1u,
-                       &barrier);
+static int cmd_begin_acquire(kage_rhi_device *device, kage_rhi_swapchain *sc,
+                             uint32_t frame) {
+  VkResult result;
+  VkCommandBufferBeginInfo begin_info;
+
+  if (sc->swapchain == VK_NULL_HANDLE) {
+    return 1;
+  }
+
+  result = vkWaitForFences(device->device, 1u, &sc->in_flight[frame], VK_TRUE,
+                           UINT64_MAX);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkWaitForFences", result);
+    return -1;
+  }
+
+  result = vkAcquireNextImageKHR(device->device, sc->swapchain, UINT64_MAX,
+                                 sc->image_available[frame], VK_NULL_HANDLE,
+                                 &sc->current_image);
+  if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+    return 1;
+  }
+  if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+    vk_log_error("vkAcquireNextImageKHR", result);
+    return -1;
+  }
+  if (sc->current_image >= sc->image_count) {
+    reset_after_acquire(sc);
+    return -1;
+  }
+  sc->acquired = 1;
+
+  /* ResetFences — только перед QueueSubmit в cmd_end_submit. */
+  result = vkResetCommandBuffer(sc->cmds[frame], 0u);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkResetCommandBuffer", result);
+    reset_after_acquire(sc);
+    return -1;
+  }
+
+  memset(&begin_info, 0, sizeof(begin_info));
+  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  result = vkBeginCommandBuffer(sc->cmds[frame], &begin_info);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkBeginCommandBuffer", result);
+    reset_after_acquire(sc);
+    return -1;
+  }
+
+  g_cmd.swapchain = sc;
+  g_cmd.buffer = sc->cmds[frame];
+  g_cmd.frame_index = frame;
+  g_cmd.recording = 1;
+  g_cmd.cleared = 0;
+  return 0;
 }
 
 static int vk_cmd_begin(kage_rhi_device *device, kage_rhi_swapchain *swapchain,
                         kage_rhi_cmd **out_cmd) {
   uint32_t frame;
-  VkResult result;
-  VkCommandBufferBeginInfo begin_info;
+  int rc;
+  int rrc;
 
   if (device == NULL || swapchain == NULL || swapchain != &g_swapchain ||
       out_cmd == NULL || g_cmd.recording) {
@@ -613,50 +802,34 @@ static int vk_cmd_begin(kage_rhi_device *device, kage_rhi_swapchain *swapchain,
   }
 
   frame = swapchain->frame_index % KAGE_VK_FRAMES;
-  result = vkWaitForFences(device->device, 1u, &swapchain->in_flight[frame],
-                           VK_TRUE, UINT64_MAX);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkWaitForFences", result);
-    return -1;
+
+  if (swapchain->swapchain == VK_NULL_HANDLE) {
+    rrc = recreate_swapchain(swapchain, swapchain->cmd_pool == VK_NULL_HANDLE);
+    if (rrc == 1) {
+      return 1;
+    }
+    if (rrc != 0) {
+      return -1;
+    }
   }
 
-  result = vkAcquireNextImageKHR(device->device, swapchain->swapchain,
-                                 UINT64_MAX, swapchain->image_available[frame],
-                                 VK_NULL_HANDLE, &swapchain->current_image);
-  if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-    vk_log_error("vkAcquireNextImageKHR", result);
+  rc = cmd_begin_acquire(device, swapchain, frame);
+  if (rc == 1) {
+    rrc = recreate_swapchain(swapchain, 0);
+    if (rrc == 1) {
+      return 1;
+    }
+    if (rrc != 0) {
+      return -1;
+    }
+    rc = cmd_begin_acquire(device, swapchain, frame);
+  }
+  if (rc == 1) {
+    return 1;
+  }
+  if (rc != 0) {
     return -1;
   }
-  if (swapchain->current_image >= swapchain->image_count) {
-    return -1;
-  }
-
-  result = vkResetFences(device->device, 1u, &swapchain->in_flight[frame]);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkResetFences", result);
-    return -1;
-  }
-  result = vkResetCommandBuffer(swapchain->cmds[frame], 0u);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkResetCommandBuffer", result);
-    return -1;
-  }
-
-  memset(&begin_info, 0, sizeof(begin_info));
-  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  result = vkBeginCommandBuffer(swapchain->cmds[frame], &begin_info);
-  if (result != VK_SUCCESS) {
-    vk_log_error("vkBeginCommandBuffer", result);
-    return -1;
-  }
-
-  g_cmd.swapchain = swapchain;
-  g_cmd.buffer = swapchain->cmds[frame];
-  g_cmd.frame_index = frame;
-  g_cmd.recording = 1;
-  g_cmd.cleared = 0;
-  swapchain->acquired = 1;
   *out_cmd = &g_cmd;
   return 0;
 }
@@ -672,6 +845,7 @@ static int vk_cmd_clear(kage_rhi_cmd *cmd, const kage_rhi_clear *color) {
   }
   sc = g_cmd.swapchain;
   if (sc->current_image >= sc->image_count) {
+    reset_after_acquire(sc);
     return -1;
   }
 
@@ -706,37 +880,48 @@ static int vk_cmd_end_submit(kage_rhi_cmd *cmd) {
   kage_rhi_device *device;
   VkSubmitInfo submit_info;
   VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  uint32_t frame;
   VkResult result;
 
   if (cmd == NULL || cmd != &g_cmd || !g_cmd.recording ||
-      g_cmd.swapchain == NULL) {
+      g_cmd.swapchain == NULL || !g_cmd.cleared) {
+    if (cmd == &g_cmd && g_cmd.swapchain != NULL && g_cmd.swapchain->acquired) {
+      reset_after_acquire(g_cmd.swapchain);
+    }
     return -1;
   }
   sc = g_cmd.swapchain;
   device = sc->device;
+  frame = g_cmd.frame_index;
 
   result = vkEndCommandBuffer(g_cmd.buffer);
   if (result != VK_SUCCESS) {
     vk_log_error("vkEndCommandBuffer", result);
-    g_cmd.recording = 0;
+    reset_after_acquire(sc);
+    return -1;
+  }
+
+  result = vkResetFences(device->device, 1u, &sc->in_flight[frame]);
+  if (result != VK_SUCCESS) {
+    vk_log_error("vkResetFences", result);
+    reset_after_acquire(sc);
     return -1;
   }
 
   memset(&submit_info, 0, sizeof(submit_info));
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit_info.waitSemaphoreCount = 1u;
-  submit_info.pWaitSemaphores = &sc->image_available[g_cmd.frame_index];
+  submit_info.pWaitSemaphores = &sc->image_available[frame];
   submit_info.pWaitDstStageMask = &wait_stage;
   submit_info.commandBufferCount = 1u;
   submit_info.pCommandBuffers = &g_cmd.buffer;
   submit_info.signalSemaphoreCount = 1u;
-  submit_info.pSignalSemaphores = &sc->render_finished[g_cmd.frame_index];
+  submit_info.pSignalSemaphores = &sc->render_finished[frame];
 
-  result = vkQueueSubmit(device->queue, 1u, &submit_info,
-                         sc->in_flight[g_cmd.frame_index]);
+  result = vkQueueSubmit(device->queue, 1u, &submit_info, sc->in_flight[frame]);
   if (result != VK_SUCCESS) {
     vk_log_error("vkQueueSubmit", result);
-    g_cmd.recording = 0;
+    reset_after_acquire(sc);
     return -1;
   }
 
@@ -748,9 +933,10 @@ static int vk_swapchain_present(kage_rhi_swapchain *swapchain) {
   VkPresentInfoKHR present_info;
   VkResult result;
   uint32_t frame;
+  int rrc;
 
   if (swapchain == NULL || swapchain != &g_swapchain || !swapchain->acquired ||
-      swapchain->device == NULL) {
+      swapchain->device == NULL || swapchain->swapchain == VK_NULL_HANDLE) {
     return -1;
   }
 
@@ -764,8 +950,18 @@ static int vk_swapchain_present(kage_rhi_swapchain *swapchain) {
   present_info.pImageIndices = &swapchain->current_image;
 
   result = vkQueuePresentKHR(swapchain->device->queue, &present_info);
-  if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+  if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+    swapchain->acquired = 0;
+    swapchain->frame_index = (swapchain->frame_index + 1u) % KAGE_VK_FRAMES;
+    rrc = recreate_swapchain(swapchain, 0);
+    if (rrc < 0) {
+      return -1;
+    }
+    return 0;
+  }
+  if (result != VK_SUCCESS) {
     vk_log_error("vkQueuePresentKHR", result);
+    reset_after_acquire(swapchain);
     return -1;
   }
 
@@ -774,17 +970,23 @@ static int vk_swapchain_present(kage_rhi_swapchain *swapchain) {
   return 0;
 }
 
-static int vk_stub_create(kage_rhi_device *device, size_t size, uint32_t usage,
-                          kage_rhi_buffer **out_buffer) {
+static int vk_stub_any(void) {
+  return -1;
+}
+static void vk_stub_nop(void) {}
+
+static int vk_stub_buffer_create(kage_rhi_device *device, size_t size,
+                                 uint32_t usage, kage_rhi_buffer **out_buffer) {
   (void)device;
   (void)size;
   (void)usage;
   (void)out_buffer;
-  return -1;
+  return vk_stub_any();
 }
 
 static void vk_stub_buffer_destroy(kage_rhi_buffer *buffer) {
   (void)buffer;
+  vk_stub_nop();
 }
 
 static int vk_stub_texture_create(kage_rhi_device *device, uint32_t width,
@@ -795,11 +997,12 @@ static int vk_stub_texture_create(kage_rhi_device *device, uint32_t width,
   (void)height;
   (void)format;
   (void)out_texture;
-  return -1;
+  return vk_stub_any();
 }
 
 static void vk_stub_texture_destroy(kage_rhi_texture *texture) {
   (void)texture;
+  vk_stub_nop();
 }
 
 static int vk_stub_pipeline_create(kage_rhi_device *device, const void *desc,
@@ -807,11 +1010,12 @@ static int vk_stub_pipeline_create(kage_rhi_device *device, const void *desc,
   (void)device;
   (void)desc;
   (void)out_pipeline;
-  return -1;
+  return vk_stub_any();
 }
 
 static void vk_stub_pipeline_destroy(kage_rhi_pipeline *pipeline) {
   (void)pipeline;
+  vk_stub_nop();
 }
 
 static const kage_rhi_vtable g_vk_vtable = {
@@ -823,7 +1027,7 @@ static const kage_rhi_vtable g_vk_vtable = {
     .cmd_begin = vk_cmd_begin,
     .cmd_clear = vk_cmd_clear,
     .cmd_end_submit = vk_cmd_end_submit,
-    .buffer_create = vk_stub_create,
+    .buffer_create = vk_stub_buffer_create,
     .buffer_destroy = vk_stub_buffer_destroy,
     .texture_create = vk_stub_texture_create,
     .texture_destroy = vk_stub_texture_destroy,

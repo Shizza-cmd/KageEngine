@@ -15,21 +15,24 @@ option(KAGE_WITH_VULKAN "Build Vulkan RHI plugin and related tests" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(KageCompiler)
-include(FetchContent)
 
-# SDL3 (нет стабильного libsdl3-dev в базовом apt — FetchContent).
-set(SDL_SHARED ON CACHE BOOL "" FORCE)
-set(SDL_STATIC OFF CACHE BOOL "" FORCE)
-set(SDL_TEST OFF CACHE BOOL "" FORCE)
-set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  SDL3
-  GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-  GIT_TAG release-3.2.10
-  GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(SDL3)
+# SDL3: системный пакет, иначе FetchContent.
+find_package(SDL3 CONFIG QUIET)
+if(NOT SDL3_FOUND)
+  include(FetchContent)
+  set(SDL_SHARED ON CACHE BOOL "" FORCE)
+  set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+  set(SDL_TEST OFF CACHE BOOL "" FORCE)
+  set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+  set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    SDL3
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG release-3.2.10
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(SDL3)
+endif()
 
 add_library(kage_core STATIC
   src/core/alloc.c

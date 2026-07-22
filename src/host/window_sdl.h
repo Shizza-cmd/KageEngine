@@ -24,7 +24,7 @@ typedef struct kage_window kage_window;
 kage_window *kage_window_create(const char *title, uint32_t width,
                                 uint32_t height);
 
-/** Уничтожает окно и SDL (если больше нет окон). */
+/** Уничтожает окно и вызывает SDL_Quit (один window на процесс). */
 void kage_window_destroy(kage_window *window);
 
 /**

@@ -122,6 +122,13 @@ int kage_pool_free(kage_pool *pool, void *ptr) {
     return -1;
   }
 
+  /* Double-free: ptr уже в freelist. */
+  for (void *it = pool->free_head; it != NULL; it = *(void **)it) {
+    if (it == ptr) {
+      return -1;
+    }
+  }
+
   *(void **)ptr = pool->free_head;
   pool->free_head = ptr;
   pool->free_count++;

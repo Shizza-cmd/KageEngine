@@ -90,6 +90,9 @@ static void test_rhi_edge_cases(void) {
   expect(rhi->swapchain_create(device, NULL, 64u, 0u, &sc) == -1, "height 0");
   expect(rhi->swapchain_create(NULL, NULL, 64u, 64u, &sc) == -1,
          "swapchain NULL device");
+  expect(rhi->swapchain_create((kage_rhi_device *)(void *)0x1, NULL, 64u, 64u,
+                               &sc) == -1,
+         "foreign device rejected");
   expect(rhi->swapchain_create(device, NULL, 64u, 64u, NULL) == -1,
          "swapchain NULL out");
   expect(rhi->swapchain_create(device, NULL, 64u, 64u, &sc) == 0,
@@ -115,8 +118,9 @@ static void test_rhi_edge_cases(void) {
   rhi->texture_destroy(NULL);
   rhi->pipeline_destroy(NULL);
 
-  rhi->swapchain_destroy(sc);
+  /* Destroy device while swapchain alive — cascade reset. */
   rhi->device_destroy(device);
+  expect(rhi->swapchain_present(sc) == -1, "present after device destroy");
 
   kage_plugin_manager_shutdown(&mgr);
   kage_api_shutdown(&rt);

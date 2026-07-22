@@ -90,6 +90,17 @@ int main(void) {
     expect(rhi->swapchain_present(sc) == 0, "present");
   }
 
+  /* end без clear → hard reset → следующий кадр снова ok */
+  {
+    kage_rhi_cmd *cmd = NULL;
+    expect(rhi->cmd_begin(device, sc, &cmd) == 0, "begin before bad end");
+    expect(rhi->cmd_end_submit(cmd) != 0, "end without clear fails");
+    expect(rhi->cmd_begin(device, sc, &cmd) == 0, "begin after hard reset");
+    expect(rhi->cmd_clear(cmd, &clear) == 0, "clear after reset");
+    expect(rhi->cmd_end_submit(cmd) == 0, "end after reset");
+    expect(rhi->swapchain_present(sc) == 0, "present after reset");
+  }
+
   rhi->swapchain_destroy(sc);
   rhi->device_destroy(device);
   kage_window_destroy(window);

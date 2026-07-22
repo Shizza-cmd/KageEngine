@@ -12,40 +12,64 @@
 #include "kage/rhi/rhi.h"
 
 #include <atomic>
+#include <climits>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 static std::atomic<bool> g_running{true};
+
+struct host_state {
+  kage_runtime *rt;
+  kage_plugin_manager *mgr;
+  kage_window *window;
+  const kage_rhi_vtable *rhi;
+  kage_rhi_swapchain *sc;
+  kage_rhi_device *device;
+};
 
 static void kage_on_signal(int /*sig*/) {
   g_running.store(false);
 }
 
 static int parse_positive_int(const char *s) {
-  int value = 0;
+  char *end = nullptr;
+  unsigned long value = 0ul;
   if (s == nullptr || *s == '\0') {
     return 1;
   }
-  for (const char *p = s; *p != '\0'; ++p) {
-    if (*p < '0' || *p > '9') {
-      return 1;
-    }
-    value = value * 10 + (*p - '0');
+  value = std::strtoul(s, &end, 10);
+  if (end == s || *end != '\0' || value == 0ul ||
+      value > (unsigned long)INT_MAX) {
+    return 1;
   }
-  return value > 0 ? value : 1;
+  return (int)value;
 }
 
-static void cleanup_rhi(const kage_rhi_vtable *rhi, kage_rhi_swapchain *sc,
-                        kage_rhi_device *device) {
-  if (rhi == nullptr) {
+static void host_cleanup(host_state *st) {
+  if (st == nullptr) {
     return;
   }
-  if (sc != nullptr && rhi->swapchain_destroy != nullptr) {
-    rhi->swapchain_destroy(sc);
+  if (st->rhi != nullptr) {
+    if (st->sc != nullptr && st->rhi->swapchain_destroy != nullptr) {
+      st->rhi->swapchain_destroy(st->sc);
+      st->sc = nullptr;
+    }
+    if (st->device != nullptr && st->rhi->device_destroy != nullptr) {
+      st->rhi->device_destroy(st->device);
+      st->device = nullptr;
+    }
   }
-  if (device != nullptr && rhi->device_destroy != nullptr) {
-    rhi->device_destroy(device);
+  if (st->window != nullptr) {
+    kage_window_destroy(st->window);
+    st->window = nullptr;
+  }
+  if (st->mgr != nullptr) {
+    kage_plugin_manager_shutdown(st->mgr);
+  }
+  if (st->rt != nullptr) {
+    kage_api_shutdown(st->rt);
   }
 }
 
@@ -55,6 +79,16 @@ int main(int argc, char **argv) {
   int frames = 3;
   int use_window = 0;
   int enable_validation = 0;
+  int exit_code = 0;
+  kage_runtime rt{};
+  kage_plugin_manager mgr{};
+  host_state st{};
+  uint32_t win_w = 1280u;
+  uint32_t win_h = 720u;
+  kage_rhi_clear clear{};
+
+  st.rt = &rt;
+  st.mgr = &mgr;
 
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--plugin") == 0 && i + 1 < argc) {
@@ -81,13 +115,10 @@ int main(int argc, char **argv) {
 
   std::signal(SIGINT, kage_on_signal);
 
-  kage_runtime rt;
   if (kage_api_init(&rt, 1024u * 1024u) != 0) {
     std::fprintf(stderr, "kage_api_init failed\n");
     return 1;
   }
-
-  kage_plugin_manager mgr;
   kage_plugin_manager_init(&mgr, &rt.api);
 
   for (uint32_t i = 0; i < plugin_count; ++i) {
@@ -95,132 +126,100 @@ int main(int argc, char **argv) {
     if (rc != KAGE_PLUGIN_OK) {
       kage_log_error(&rt.log, "failed to load plugin %s (code %d)", plugins[i],
                      rc);
-      kage_plugin_manager_shutdown(&mgr);
-      kage_api_shutdown(&rt);
-      return 1;
+      exit_code = 1;
+      goto cleanup;
     }
     kage_log_info(&rt.log, "loaded plugin: %s", plugins[i]);
   }
 
-  kage_window *window = nullptr;
-  uint32_t win_w = 1280u;
-  uint32_t win_h = 720u;
   if (use_window) {
     if (rt.api.rhi == nullptr) {
       kage_log_error(&rt.log, "--window requires an RHI plugin");
-      kage_plugin_manager_shutdown(&mgr);
-      kage_api_shutdown(&rt);
-      return 1;
+      exit_code = 1;
+      goto cleanup;
     }
-    window = kage_window_create("Kage", win_w, win_h);
-    if (window == nullptr) {
+    st.window = kage_window_create("Kage", win_w, win_h);
+    if (st.window == nullptr) {
       kage_log_error(&rt.log, "window create failed");
-      kage_plugin_manager_shutdown(&mgr);
-      kage_api_shutdown(&rt);
-      return 1;
+      exit_code = 1;
+      goto cleanup;
     }
-    kage_window_size(window, &win_w, &win_h);
+    kage_window_size(st.window, &win_w, &win_h);
   }
 
-  kage_rhi_device *rhi_device = nullptr;
-  kage_rhi_swapchain *rhi_sc = nullptr;
-  const kage_rhi_vtable *rhi = rt.api.rhi;
-
-  if (rhi != nullptr) {
-    if (rhi->device_create == nullptr || rhi->device_destroy == nullptr ||
-        rhi->cmd_begin == nullptr || rhi->cmd_end_submit == nullptr) {
+  st.rhi = rt.api.rhi;
+  if (st.rhi != nullptr) {
+    if (st.rhi->device_create == nullptr || st.rhi->device_destroy == nullptr ||
+        st.rhi->cmd_begin == nullptr || st.rhi->cmd_end_submit == nullptr) {
       kage_log_error(&rt.log, "rhi vtable incomplete");
-      kage_window_destroy(window);
-      kage_plugin_manager_shutdown(&mgr);
-      kage_api_shutdown(&rt);
-      return 1;
+      exit_code = 1;
+      goto cleanup;
     }
 
     kage_rhi_device_desc desc{};
     desc.app_name = "kage_host";
     desc.enable_validation = enable_validation != 0 ? 1u : 0u;
-    if (rhi->device_create(&desc, &rhi_device) != 0 || rhi_device == nullptr) {
+    if (st.rhi->device_create(&desc, &st.device) != 0 || st.device == nullptr) {
       kage_log_error(&rt.log, "rhi device_create failed");
-      kage_window_destroy(window);
-      kage_plugin_manager_shutdown(&mgr);
-      kage_api_shutdown(&rt);
-      return 1;
+      exit_code = 1;
+      goto cleanup;
     }
     kage_log_info(&rt.log, "rhi device ready");
 
     if (use_window) {
-      if (rhi->swapchain_create == nullptr ||
-          rhi->swapchain_destroy == nullptr ||
-          rhi->swapchain_present == nullptr || rhi->cmd_clear == nullptr) {
+      if (st.rhi->swapchain_create == nullptr ||
+          st.rhi->swapchain_destroy == nullptr ||
+          st.rhi->swapchain_present == nullptr ||
+          st.rhi->cmd_clear == nullptr) {
         kage_log_error(&rt.log, "rhi vtable missing swapchain/clear");
-        cleanup_rhi(rhi, nullptr, rhi_device);
-        kage_window_destroy(window);
-        kage_plugin_manager_shutdown(&mgr);
-        kage_api_shutdown(&rt);
-        return 1;
+        exit_code = 1;
+        goto cleanup;
       }
-      if (rhi->swapchain_create(rhi_device, kage_window_raw(window), win_w,
-                                win_h, &rhi_sc) != 0 ||
-          rhi_sc == nullptr) {
+      if (st.rhi->swapchain_create(st.device, kage_window_raw(st.window), win_w,
+                                   win_h, &st.sc) != 0 ||
+          st.sc == nullptr) {
         kage_log_error(&rt.log, "rhi swapchain_create failed");
-        cleanup_rhi(rhi, nullptr, rhi_device);
-        kage_window_destroy(window);
-        kage_plugin_manager_shutdown(&mgr);
-        kage_api_shutdown(&rt);
-        return 1;
+        exit_code = 1;
+        goto cleanup;
       }
       kage_log_info(&rt.log, "rhi swapchain ready %ux%u", win_w, win_h);
     }
   }
 
-  kage_rhi_clear clear{};
   clear.r = 0.12f;
   clear.g = 0.18f;
   clear.b = 0.28f;
   clear.a = 1.0f;
 
   for (int frame = 0; frame < frames && g_running.load(); ++frame) {
-    if (window != nullptr && kage_window_poll(window) == 0) {
+    if (st.window != nullptr && kage_window_poll(st.window) == 0) {
       break;
     }
 
     kage_arena_reset(&rt.frame_arena);
     const float dt = 1.0f / 60.0f;
 
-    if (rhi != nullptr && rhi_device != nullptr && use_window) {
+    /* RHI-кадр только с окном; headless — device-only smoke. */
+    if (use_window && st.rhi != nullptr && st.device != nullptr &&
+        st.sc != nullptr) {
       kage_rhi_cmd *cmd = nullptr;
-      if (rhi->cmd_begin(rhi_device, rhi_sc, &cmd) != 0 ||
-          rhi->cmd_clear(cmd, &clear) != 0 || rhi->cmd_end_submit(cmd) != 0 ||
-          rhi->swapchain_present(rhi_sc) != 0) {
+      const int begin = st.rhi->cmd_begin(st.device, st.sc, &cmd);
+      if (begin == 1) {
+        /* minimized / swapchain deferred — пропуск кадра */
+      } else if (begin != 0 || st.rhi->cmd_clear(cmd, &clear) != 0 ||
+                 st.rhi->cmd_end_submit(cmd) != 0 ||
+                 st.rhi->swapchain_present(st.sc) != 0) {
         kage_log_error(&rt.log, "rhi window frame failed");
-        cleanup_rhi(rhi, rhi_sc, rhi_device);
-        kage_window_destroy(window);
-        kage_plugin_manager_shutdown(&mgr);
-        kage_api_shutdown(&rt);
-        return 1;
+        exit_code = 1;
+        goto cleanup;
       }
-    } else if (rhi != nullptr && rhi_device != nullptr && !use_window) {
-      /* Headless: кадр без swapchain (null допускает NULL sc). */
-      kage_rhi_cmd *cmd = nullptr;
-      if (rhi->cmd_begin(rhi_device, nullptr, &cmd) == 0) {
-        if (rhi->cmd_end_submit(cmd) != 0) {
-          kage_log_error(&rt.log, "rhi headless frame failed");
-          cleanup_rhi(rhi, nullptr, rhi_device);
-          kage_plugin_manager_shutdown(&mgr);
-          kage_api_shutdown(&rt);
-          return 1;
-        }
-      }
-      /* Vulkan отклоняет NULL swapchain — device-only smoke, ок. */
     }
 
     kage_plugin_tick_all(&mgr, dt);
     (void)kage_event_publish(&rt.bus, KAGE_EVENT_FRAME, &dt);
   }
 
-  cleanup_rhi(rhi, rhi_sc, rhi_device);
-  kage_window_destroy(window);
-  kage_plugin_manager_shutdown(&mgr);
-  kage_api_shutdown(&rt);
-  return 0;
+cleanup:
+  host_cleanup(&st);
+  return exit_code;
 }

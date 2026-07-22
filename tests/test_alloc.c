@@ -42,9 +42,20 @@ static void test_pool_reuse(void) {
   kage_pool_shutdown(&pool);
 }
 
+static void test_pool_double_free(void) {
+  kage_pool pool;
+  expect(kage_pool_init(&pool, 32, 2) == 0, "pool_init");
+  void *p = kage_pool_alloc(&pool);
+  expect(p != NULL, "alloc");
+  expect(kage_pool_free(&pool, p) == 0, "free once");
+  expect(kage_pool_free(&pool, p) == -1, "double free rejected");
+  kage_pool_shutdown(&pool);
+}
+
 int main(void) {
   test_arena_reset();
   test_pool_reuse();
+  test_pool_double_free();
   if (g_failures != 0) {
     fprintf(stderr, "%d failures\n", g_failures);
     return 1;
