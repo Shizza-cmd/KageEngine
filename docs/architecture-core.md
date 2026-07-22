@@ -13,21 +13,22 @@
 ./build/kage_host --plugin ./build/plugins/kage_rhi_null.so --frames 3
 
 # Vulkan clear + triangle (нужен дисплей или xvfb-run)
-xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so --window --frames 60
+xvfb-run -a ./build/kage_host --plugin ./build/plugins/kage_rhi_vulkan.so \
+  --window --texture --ecs --frames 60
 ```
 
 Windows:
 
 ```bat
-build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames 60
+build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --texture --ecs --frames 60
 ```
 
 ## Цикл кадра (с `--window`)
 
 1. `kage_api_init` — arena, log, bus; `api.rhi = NULL`.
 2. `kage_plugin_load` — RHI-плагин пишет `api.rhi`.
-3. SDL3-окно → `device_create` → `swapchain_create` → buffer/pipeline (triangle SPIR-V).
-4. Кадр: poll/resize → `cmd_begin` → `cmd_clear` → `cmd_draw` → `cmd_end_submit` → `present` → tick → `EVENT_FRAME`.
+3. SDL3-окно → `device_create` → `swapchain_create` → buffer/pipeline (textured SPIR-V).
+4. Кадр: poll/resize → `cmd_begin` → `cmd_clear` → `cmd_bind_texture` → (`cmd_set_translation` + draw)×N → `cmd_end_submit` → `present` → tick → `EVENT_FRAME`.
 5. Destroy resources → shutdown плагинов → `kage_api_shutdown`.
 
 Без `--window`: **device-only smoke** — host создаёт device и не вызывает `cmd_*` / present.
@@ -36,7 +37,7 @@ build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames
 
 | Поле | Тип | Описание |
 |------|-----|----------|
-| `abi_version` | `uint32_t` | Должен быть `KAGE_ABI_VERSION` (сейчас `4`) |
+| `abi_version` | `uint32_t` | Должен быть `KAGE_ABI_VERSION` (сейчас `5`) |
 | `name` | `const char *` | Имя модуля |
 | `init` | `int (*)(kage_api *)` | Обязателен; `0` = успех |
 | `tick` | `void (*)(float)` | Опционально |
@@ -55,7 +56,7 @@ build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames
 
 Поле `rhi` пишет **один** RHI-плагин при `init`.
 
-## RHI ABI 4
+## RHI ABI 5
 
 Контракт: [`include/kage/rhi/rhi.h`](../include/kage/rhi/rhi.h).
 
@@ -63,6 +64,8 @@ build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames
 |-------|-----------|
 | `cmd_begin` | `0` ok; `1` try later; `-1` ошибка |
 | `cmd_clear` | Begin render pass + clear |
+| `cmd_bind_texture` | Sampled texture; `NULL` = белая 1×1 |
+| `cmd_set_translation` | Push-constant смещение XY (NDC) |
 | `cmd_draw` / `cmd_draw_indexed` | После clear, до end |
 | `cmd_end_submit` | End render pass + QueueSubmit |
 | `swapchain_present` | Present; `OUT_OF_DATE` → soft recreate |
@@ -70,14 +73,14 @@ build\kage_host.exe --plugin build\plugins\kage_rhi_vulkan.dll --window --frames
 | `buffer_*` / `pipeline_*` | Vertex/index HOST_VISIBLE; pipeline после swapchain |
 | `texture_*` | RGBA8 create/write (Vulkan + null) |
 
-Vertex layout: `float2 pos + float3 color` (stride 20).
+Vertex layout: `float2 pos + float3 color` (stride 20). UV в шейдере: `pos * 0.5 + 0.5`.
 
-Host CLI extras: `--mesh`, `--imgui`, `--ecs`.
+Host CLI extras: `--mesh`, `--texture [path]`, `--imgui`, `--ecs` (`--frames 0` = до закрытия окна).
 
 | Плагин | Описание |
 |--------|----------|
 | `kage_rhi_null` | Заглушка для CI |
-| `kage_rhi_vulkan` | Clear + draw + present + resize |
+| `kage_rhi_vulkan` | Clear + textured draw + present + resize |
 
 ## Коды ошибок плагинов
 

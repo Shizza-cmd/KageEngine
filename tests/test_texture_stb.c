@@ -53,6 +53,21 @@ int main(void) {
     kage_api_shutdown(&rt);
     return 1;
   }
+  {
+    kage_rhi_cmd *cmd = NULL;
+    if (rhi->cmd_begin(device, NULL, &cmd) != 0 ||
+        rhi->cmd_bind_texture(cmd, tex) != 0 ||
+        rhi->cmd_set_translation(cmd, 0.0f, 0.0f) != 0 ||
+        rhi->cmd_end_submit(cmd) != 0) {
+      fprintf(stderr, "FAIL: bind texture path\n");
+      rhi->texture_destroy(tex);
+      rhi->device_destroy(device);
+      kage_texture_free(rgba);
+      kage_plugin_manager_shutdown(&mgr);
+      kage_api_shutdown(&rt);
+      return 1;
+    }
+  }
   rhi->texture_destroy(tex);
   rhi->device_destroy(device);
   kage_plugin_manager_shutdown(&mgr);

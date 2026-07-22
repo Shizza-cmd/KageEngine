@@ -88,6 +88,13 @@ typedef struct kage_rhi_vtable {
   int (*cmd_draw_indexed)(kage_rhi_cmd *cmd, kage_rhi_pipeline *pipeline,
                           kage_rhi_buffer *vertex_buffer,
                           kage_rhi_buffer *index_buffer, uint32_t index_count);
+  /**
+   * Привязывает sampled texture к последующим draw.
+   * texture == NULL — белая 1x1 (без внешнего ассета).
+   */
+  int (*cmd_bind_texture)(kage_rhi_cmd *cmd, kage_rhi_texture *texture);
+  /** Push-constant смещение XY в NDC (до следующего draw). */
+  int (*cmd_set_translation)(kage_rhi_cmd *cmd, float x, float y);
   int (*cmd_end_submit)(kage_rhi_cmd *cmd);
 
   int (*buffer_create)(kage_rhi_device *device, size_t size, uint32_t usage,

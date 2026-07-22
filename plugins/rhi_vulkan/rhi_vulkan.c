@@ -84,6 +84,7 @@ struct kage_rhi_texture {
   VkImageView view;
   uint32_t width;
   uint32_t height;
+  VkImageLayout layout;
 };
 struct kage_rhi_pipeline {
   int alive;
@@ -100,6 +101,14 @@ static kage_rhi_buffer g_buffer;
 static kage_rhi_buffer g_index_buffer;
 static kage_rhi_pipeline g_pipeline;
 static kage_rhi_texture g_texture;
+static kage_rhi_texture g_white_texture;
+static VkSampler g_sampler;
+static VkDescriptorSetLayout g_tex_dsl;
+static VkDescriptorPool g_tex_pool;
+static VkDescriptorSet g_tex_set;
+static int g_tex_infra_ready;
+static float g_translation_x;
+static float g_translation_y;
 
 static void vk_log_error(const char *msg, VkResult result) {
   if (g_api != NULL && g_api->log_write != NULL && g_api->log != NULL) {
@@ -112,6 +121,9 @@ static void vk_pipeline_destroy(kage_rhi_pipeline *pipeline);
 static void vk_buffer_destroy(kage_rhi_buffer *buffer);
 static void vk_texture_destroy(kage_rhi_texture *texture);
 static void destroy_framebuffers(kage_rhi_swapchain *sc);
+static void destroy_tex_infra(void);
+static int ensure_tex_infra(kage_rhi_device *device);
+static int update_bound_texture(kage_rhi_texture *texture);
 
 static uint32_t find_memory_type(VkPhysicalDevice phys, uint32_t type_filter,
                                  VkMemoryPropertyFlags props) {
@@ -125,6 +137,329 @@ static uint32_t find_memory_type(VkPhysicalDevice phys, uint32_t type_filter,
     }
   }
   return UINT32_MAX;
+}
+
+static int transition_texture_layout(kage_rhi_texture *texture,
+                                     VkImageLayout new_layout) {
+  VkCommandPoolCreateInfo pool_info;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  VkCommandBufferAllocateInfo alloc_info;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkCommandBufferBeginInfo begin_info;
+  VkImageMemoryBarrier barrier;
+  VkSubmitInfo submit_info;
+  VkFenceCreateInfo fence_info;
+  VkFence fence = VK_NULL_HANDLE;
+  VkResult result;
+
+  if (texture == NULL || !texture->alive || g_device.device == VK_NULL_HANDLE ||
+      texture->layout == new_layout) {
+    return 0;
+  }
+
+  memset(&pool_info, 0, sizeof(pool_info));
+  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pool_info.queueFamilyIndex = g_device.queue_family;
+  pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+  result = vkCreateCommandPool(g_device.device, &pool_info, NULL, &pool);
+  if (result != VK_SUCCESS) {
+    return -1;
+  }
+  memset(&alloc_info, 0, sizeof(alloc_info));
+  alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  alloc_info.commandPool = pool;
+  alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc_info.commandBufferCount = 1u;
+  result = vkAllocateCommandBuffers(g_device.device, &alloc_info, &cmd);
+  if (result != VK_SUCCESS) {
+    vkDestroyCommandPool(g_device.device, pool, NULL);
+    return -1;
+  }
+  memset(&begin_info, 0, sizeof(begin_info));
+  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  result = vkBeginCommandBuffer(cmd, &begin_info);
+  if (result != VK_SUCCESS) {
+    vkDestroyCommandPool(g_device.device, pool, NULL);
+    return -1;
+  }
+  memset(&barrier, 0, sizeof(barrier));
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.oldLayout = texture->layout;
+  barrier.newLayout = new_layout;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = texture->image;
+  barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  barrier.subresourceRange.levelCount = 1u;
+  barrier.subresourceRange.layerCount = 1u;
+  barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u, NULL, 0u,
+                       NULL, 1u, &barrier);
+  result = vkEndCommandBuffer(cmd);
+  if (result != VK_SUCCESS) {
+    vkDestroyCommandPool(g_device.device, pool, NULL);
+    return -1;
+  }
+  memset(&fence_info, 0, sizeof(fence_info));
+  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  result = vkCreateFence(g_device.device, &fence_info, NULL, &fence);
+  if (result != VK_SUCCESS) {
+    vkDestroyCommandPool(g_device.device, pool, NULL);
+    return -1;
+  }
+  memset(&submit_info, 0, sizeof(submit_info));
+  submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit_info.commandBufferCount = 1u;
+  submit_info.pCommandBuffers = &cmd;
+  result = vkQueueSubmit(g_device.queue, 1u, &submit_info, fence);
+  if (result == VK_SUCCESS) {
+    result = vkWaitForFences(g_device.device, 1u, &fence, VK_TRUE, UINT64_MAX);
+  }
+  vkDestroyFence(g_device.device, fence, NULL);
+  vkDestroyCommandPool(g_device.device, pool, NULL);
+  if (result != VK_SUCCESS) {
+    return -1;
+  }
+  texture->layout = new_layout;
+  return 0;
+}
+
+static int update_bound_texture(kage_rhi_texture *texture) {
+  VkDescriptorImageInfo image_info;
+  VkWriteDescriptorSet write;
+  if (!g_tex_infra_ready || texture == NULL || !texture->alive ||
+      texture->view == VK_NULL_HANDLE) {
+    return -1;
+  }
+  if (transition_texture_layout(
+          texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != 0) {
+    if (transition_texture_layout(texture, VK_IMAGE_LAYOUT_GENERAL) != 0) {
+      return -1;
+    }
+  }
+  memset(&image_info, 0, sizeof(image_info));
+  image_info.sampler = g_sampler;
+  image_info.imageView = texture->view;
+  image_info.imageLayout = texture->layout;
+  memset(&write, 0, sizeof(write));
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = g_tex_set;
+  write.dstBinding = 0u;
+  write.descriptorCount = 1u;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  write.pImageInfo = &image_info;
+  vkUpdateDescriptorSets(g_device.device, 1u, &write, 0u, NULL);
+  return 0;
+}
+
+static void destroy_tex_infra(void) {
+  if (g_device.device != VK_NULL_HANDLE) {
+    if (g_tex_pool != VK_NULL_HANDLE) {
+      vkDestroyDescriptorPool(g_device.device, g_tex_pool, NULL);
+      g_tex_pool = VK_NULL_HANDLE;
+      g_tex_set = VK_NULL_HANDLE;
+    }
+    if (g_tex_dsl != VK_NULL_HANDLE) {
+      vkDestroyDescriptorSetLayout(g_device.device, g_tex_dsl, NULL);
+      g_tex_dsl = VK_NULL_HANDLE;
+    }
+    if (g_sampler != VK_NULL_HANDLE) {
+      vkDestroySampler(g_device.device, g_sampler, NULL);
+      g_sampler = VK_NULL_HANDLE;
+    }
+  }
+  if (g_white_texture.alive) {
+    vk_texture_destroy(&g_white_texture);
+  }
+  g_tex_infra_ready = 0;
+  g_translation_x = 0.0f;
+  g_translation_y = 0.0f;
+}
+
+static int create_white_texture(kage_rhi_device *device) {
+  const unsigned char white[4] = {255u, 255u, 255u, 255u};
+  if (g_white_texture.alive) {
+    return 0;
+  }
+  /* Reuse texture_create path via temporary swap of g_texture is messy;
+   * build 1x1 inline. */
+  {
+    VkImageCreateInfo img_info;
+    VkMemoryRequirements mem_req;
+    VkMemoryAllocateInfo alloc_info;
+    VkImageViewCreateInfo view_info;
+    uint32_t mem_type;
+    VkResult result;
+    void *mapped = NULL;
+
+    memset(&g_white_texture, 0, sizeof(g_white_texture));
+    memset(&img_info, 0, sizeof(img_info));
+    img_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    img_info.imageType = VK_IMAGE_TYPE_2D;
+    img_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img_info.extent.width = 1u;
+    img_info.extent.height = 1u;
+    img_info.extent.depth = 1u;
+    img_info.mipLevels = 1u;
+    img_info.arrayLayers = 1u;
+    img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_info.tiling = VK_IMAGE_TILING_LINEAR;
+    img_info.usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    img_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    result =
+        vkCreateImage(device->device, &img_info, NULL, &g_white_texture.image);
+    if (result != VK_SUCCESS) {
+      return -1;
+    }
+    vkGetImageMemoryRequirements(device->device, g_white_texture.image,
+                                 &mem_req);
+    mem_type = find_memory_type(device->physical, mem_req.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mem_type == UINT32_MAX) {
+      vkDestroyImage(device->device, g_white_texture.image, NULL);
+      memset(&g_white_texture, 0, sizeof(g_white_texture));
+      return -1;
+    }
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = mem_req.size;
+    alloc_info.memoryTypeIndex = mem_type;
+    result = vkAllocateMemory(device->device, &alloc_info, NULL,
+                              &g_white_texture.memory);
+    if (result != VK_SUCCESS) {
+      vkDestroyImage(device->device, g_white_texture.image, NULL);
+      memset(&g_white_texture, 0, sizeof(g_white_texture));
+      return -1;
+    }
+    result = vkBindImageMemory(device->device, g_white_texture.image,
+                               g_white_texture.memory, 0u);
+    if (result != VK_SUCCESS) {
+      vkFreeMemory(device->device, g_white_texture.memory, NULL);
+      vkDestroyImage(device->device, g_white_texture.image, NULL);
+      memset(&g_white_texture, 0, sizeof(g_white_texture));
+      return -1;
+    }
+    result = vkMapMemory(device->device, g_white_texture.memory, 0u, 4u, 0u,
+                         &mapped);
+    if (result != VK_SUCCESS) {
+      vkFreeMemory(device->device, g_white_texture.memory, NULL);
+      vkDestroyImage(device->device, g_white_texture.image, NULL);
+      memset(&g_white_texture, 0, sizeof(g_white_texture));
+      return -1;
+    }
+    memcpy(mapped, white, 4u);
+    vkUnmapMemory(device->device, g_white_texture.memory);
+    memset(&view_info, 0, sizeof(view_info));
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = g_white_texture.image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.levelCount = 1u;
+    view_info.subresourceRange.layerCount = 1u;
+    result = vkCreateImageView(device->device, &view_info, NULL,
+                               &g_white_texture.view);
+    if (result != VK_SUCCESS) {
+      vkFreeMemory(device->device, g_white_texture.memory, NULL);
+      vkDestroyImage(device->device, g_white_texture.image, NULL);
+      memset(&g_white_texture, 0, sizeof(g_white_texture));
+      return -1;
+    }
+    g_white_texture.alive = 1;
+    g_white_texture.width = 1u;
+    g_white_texture.height = 1u;
+    g_white_texture.layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+  }
+  return 0;
+}
+
+static int ensure_tex_infra(kage_rhi_device *device) {
+  VkSamplerCreateInfo sampler_info;
+  VkDescriptorSetLayoutBinding binding;
+  VkDescriptorSetLayoutCreateInfo dsl_info;
+  VkDescriptorPoolSize pool_size;
+  VkDescriptorPoolCreateInfo pool_info;
+  VkDescriptorSetAllocateInfo set_alloc;
+  VkResult result;
+
+  if (g_tex_infra_ready) {
+    return 0;
+  }
+  if (device == NULL || device->device == VK_NULL_HANDLE) {
+    return -1;
+  }
+  if (create_white_texture(device) != 0) {
+    return -1;
+  }
+
+  memset(&sampler_info, 0, sizeof(sampler_info));
+  sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  sampler_info.magFilter = VK_FILTER_NEAREST;
+  sampler_info.minFilter = VK_FILTER_NEAREST;
+  sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  result = vkCreateSampler(device->device, &sampler_info, NULL, &g_sampler);
+  if (result != VK_SUCCESS) {
+    destroy_tex_infra();
+    return -1;
+  }
+
+  memset(&binding, 0, sizeof(binding));
+  binding.binding = 0u;
+  binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  binding.descriptorCount = 1u;
+  binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  memset(&dsl_info, 0, sizeof(dsl_info));
+  dsl_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  dsl_info.bindingCount = 1u;
+  dsl_info.pBindings = &binding;
+  result =
+      vkCreateDescriptorSetLayout(device->device, &dsl_info, NULL, &g_tex_dsl);
+  if (result != VK_SUCCESS) {
+    destroy_tex_infra();
+    return -1;
+  }
+
+  memset(&pool_size, 0, sizeof(pool_size));
+  pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  pool_size.descriptorCount = 1u;
+  memset(&pool_info, 0, sizeof(pool_info));
+  pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  pool_info.maxSets = 1u;
+  pool_info.poolSizeCount = 1u;
+  pool_info.pPoolSizes = &pool_size;
+  result =
+      vkCreateDescriptorPool(device->device, &pool_info, NULL, &g_tex_pool);
+  if (result != VK_SUCCESS) {
+    destroy_tex_infra();
+    return -1;
+  }
+  memset(&set_alloc, 0, sizeof(set_alloc));
+  set_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  set_alloc.descriptorPool = g_tex_pool;
+  set_alloc.descriptorSetCount = 1u;
+  set_alloc.pSetLayouts = &g_tex_dsl;
+  result = vkAllocateDescriptorSets(device->device, &set_alloc, &g_tex_set);
+  if (result != VK_SUCCESS) {
+    destroy_tex_infra();
+    return -1;
+  }
+
+  g_tex_infra_ready = 1;
+  g_translation_x = 0.0f;
+  g_translation_y = 0.0f;
+  if (update_bound_texture(&g_white_texture) != 0) {
+    destroy_tex_infra();
+    return -1;
+  }
+  return 0;
 }
 
 static int create_render_pass(kage_rhi_swapchain *sc) {
@@ -506,6 +841,7 @@ static void vk_device_destroy(kage_rhi_device *device) {
   vk_buffer_destroy(&g_buffer);
   vk_buffer_destroy(&g_index_buffer);
   vk_texture_destroy(&g_texture);
+  destroy_tex_infra();
   if (device->device != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(device->device);
     vkDestroyDevice(device->device, NULL);
@@ -1028,14 +1364,21 @@ static int vk_cmd_clear(kage_rhi_cmd *cmd, const kage_rhi_clear *color) {
 static int vk_cmd_draw(kage_rhi_cmd *cmd, kage_rhi_pipeline *pipeline,
                        kage_rhi_buffer *vertex_buffer, uint32_t vertex_count) {
   VkDeviceSize offset = 0u;
+  float translation[2];
   if (cmd == NULL || cmd != &g_cmd || !g_cmd.recording || !g_cmd.pass_begun ||
       !g_cmd.cleared || pipeline == NULL || pipeline != &g_pipeline ||
       !pipeline->alive || vertex_buffer == NULL || vertex_buffer != &g_buffer ||
-      !vertex_buffer->alive || vertex_count == 0u) {
+      !vertex_buffer->alive || vertex_count == 0u || !g_tex_infra_ready) {
     return -1;
   }
+  translation[0] = g_translation_x;
+  translation[1] = g_translation_y;
   vkCmdBindPipeline(g_cmd.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     pipeline->pipeline);
+  vkCmdBindDescriptorSets(g_cmd.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipeline->layout, 0u, 1u, &g_tex_set, 0u, NULL);
+  vkCmdPushConstants(g_cmd.buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT,
+                     0u, sizeof(translation), translation);
   vkCmdBindVertexBuffers(g_cmd.buffer, 0u, 1u, &vertex_buffer->buffer, &offset);
   vkCmdDraw(g_cmd.buffer, vertex_count, 1u, 0u, 0u);
   return 0;
@@ -1046,20 +1389,49 @@ static int vk_cmd_draw_indexed(kage_rhi_cmd *cmd, kage_rhi_pipeline *pipeline,
                                kage_rhi_buffer *index_buffer,
                                uint32_t index_count) {
   VkDeviceSize offset = 0u;
+  float translation[2];
   if (cmd == NULL || cmd != &g_cmd || !g_cmd.recording || !g_cmd.pass_begun ||
       !g_cmd.cleared || pipeline == NULL || pipeline != &g_pipeline ||
       !pipeline->alive || vertex_buffer == NULL || vertex_buffer != &g_buffer ||
       !vertex_buffer->alive || index_buffer == NULL ||
       index_buffer != &g_index_buffer || !index_buffer->alive ||
-      index_count == 0u) {
+      index_count == 0u || !g_tex_infra_ready) {
     return -1;
   }
+  translation[0] = g_translation_x;
+  translation[1] = g_translation_y;
   vkCmdBindPipeline(g_cmd.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     pipeline->pipeline);
+  vkCmdBindDescriptorSets(g_cmd.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipeline->layout, 0u, 1u, &g_tex_set, 0u, NULL);
+  vkCmdPushConstants(g_cmd.buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT,
+                     0u, sizeof(translation), translation);
   vkCmdBindVertexBuffers(g_cmd.buffer, 0u, 1u, &vertex_buffer->buffer, &offset);
   vkCmdBindIndexBuffer(g_cmd.buffer, index_buffer->buffer, 0u,
                        VK_INDEX_TYPE_UINT32);
   vkCmdDrawIndexed(g_cmd.buffer, index_count, 1u, 0u, 0u, 0u);
+  return 0;
+}
+
+static int vk_cmd_bind_texture(kage_rhi_cmd *cmd, kage_rhi_texture *texture) {
+  if (cmd == NULL || cmd != &g_cmd || !g_cmd.recording || !g_tex_infra_ready) {
+    return -1;
+  }
+  if (texture == NULL) {
+    return update_bound_texture(&g_white_texture);
+  }
+  if (texture != &g_texture || !texture->alive) {
+    return -1;
+  }
+  return update_bound_texture(texture);
+}
+
+static int vk_cmd_set_translation(kage_rhi_cmd *cmd, float x, float y) {
+  if (cmd == NULL || cmd != &g_cmd || !g_cmd.recording) {
+    return -1;
+  }
+  g_translation_x = x;
+  g_translation_y = y;
   return 0;
 }
 
@@ -1313,6 +1685,9 @@ static int vk_pipeline_create(kage_rhi_device *device,
       g_swapchain.render_pass == VK_NULL_HANDLE) {
     return -1;
   }
+  if (ensure_tex_infra(device) != 0) {
+    return -1;
+  }
 
   memset(&g_pipeline, 0, sizeof(g_pipeline));
   g_pipeline.vs =
@@ -1392,8 +1767,19 @@ static int vk_pipeline_create(kage_rhi_device *device,
 
   memset(&layout_info, 0, sizeof(layout_info));
   layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-  result = vkCreatePipelineLayout(device->device, &layout_info, NULL,
-                                  &g_pipeline.layout);
+  layout_info.setLayoutCount = 1u;
+  layout_info.pSetLayouts = &g_tex_dsl;
+  {
+    VkPushConstantRange push_range;
+    memset(&push_range, 0, sizeof(push_range));
+    push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    push_range.offset = 0u;
+    push_range.size = sizeof(float) * 2u;
+    layout_info.pushConstantRangeCount = 1u;
+    layout_info.pPushConstantRanges = &push_range;
+    result = vkCreatePipelineLayout(device->device, &layout_info, NULL,
+                                    &g_pipeline.layout);
+  }
   if (result != VK_SUCCESS) {
     vk_log_error("vkCreatePipelineLayout", result);
     vk_pipeline_destroy(&g_pipeline);
@@ -1519,13 +1905,15 @@ static int vk_texture_create(kage_rhi_device *device, uint32_t width,
   g_texture.alive = 1;
   g_texture.width = width;
   g_texture.height = height;
+  g_texture.layout = img_info.initialLayout;
   *out_texture = &g_texture;
   return 0;
 }
 
 static void vk_texture_destroy(kage_rhi_texture *texture) {
   kage_rhi_device *device;
-  if (texture == NULL || texture != &g_texture || !texture->alive) {
+  if (texture == NULL || !texture->alive ||
+      (texture != &g_texture && texture != &g_white_texture)) {
     return;
   }
   device = &g_device;
@@ -1564,6 +1952,11 @@ static int vk_texture_write(kage_rhi_texture *texture, const void *rgba8,
   }
   memcpy(mapped, rgba8, expect);
   vkUnmapMemory(g_device.device, texture->memory);
+  texture->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+  if (transition_texture_layout(
+          texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != 0) {
+    (void)transition_texture_layout(texture, VK_IMAGE_LAYOUT_GENERAL);
+  }
   return 0;
 }
 
@@ -1619,6 +2012,8 @@ static const kage_rhi_vtable g_vk_vtable = {
     .cmd_clear = vk_cmd_clear,
     .cmd_draw = vk_cmd_draw,
     .cmd_draw_indexed = vk_cmd_draw_indexed,
+    .cmd_bind_texture = vk_cmd_bind_texture,
+    .cmd_set_translation = vk_cmd_set_translation,
     .cmd_end_submit = vk_cmd_end_submit,
     .buffer_create = vk_buffer_create,
     .buffer_destroy = vk_buffer_destroy,
@@ -1643,6 +2038,14 @@ static int rhi_vulkan_init(kage_api *api) {
   memset(&g_index_buffer, 0, sizeof(g_index_buffer));
   memset(&g_pipeline, 0, sizeof(g_pipeline));
   memset(&g_texture, 0, sizeof(g_texture));
+  memset(&g_white_texture, 0, sizeof(g_white_texture));
+  g_sampler = VK_NULL_HANDLE;
+  g_tex_dsl = VK_NULL_HANDLE;
+  g_tex_pool = VK_NULL_HANDLE;
+  g_tex_set = VK_NULL_HANDLE;
+  g_tex_infra_ready = 0;
+  g_translation_x = 0.0f;
+  g_translation_y = 0.0f;
   api->rhi = &g_vk_vtable;
   if (api->log_write != NULL && api->log != NULL) {
     api->log_write(api->log, KAGE_LOG_INFO, "rhi_vulkan: init ok");
@@ -1676,8 +2079,7 @@ static const kage_plugin_desc g_rhi_vulkan_desc = {
 VkInstance kage_rhi_vk_instance(kage_rhi_device *device) {
   return (device == &g_device) ? g_device.instance : VK_NULL_HANDLE;
 }
-VkPhysicalDevice
-kage_rhi_vk_physical(kage_rhi_device *device) {
+VkPhysicalDevice kage_rhi_vk_physical(kage_rhi_device *device) {
   return (device == &g_device) ? g_device.physical : VK_NULL_HANDLE;
 }
 VkDevice kage_rhi_vk_device_handle(kage_rhi_device *device) {
@@ -1689,15 +2091,13 @@ VkQueue kage_rhi_vk_queue(kage_rhi_device *device) {
 uint32_t kage_rhi_vk_queue_family(kage_rhi_device *device) {
   return (device == &g_device) ? g_device.queue_family : 0u;
 }
-VkRenderPass
-kage_rhi_vk_render_pass(kage_rhi_swapchain *swapchain) {
+VkRenderPass kage_rhi_vk_render_pass(kage_rhi_swapchain *swapchain) {
   return (swapchain == &g_swapchain) ? g_swapchain.render_pass : VK_NULL_HANDLE;
 }
 VkCommandBuffer kage_rhi_vk_cmd_buffer(kage_rhi_cmd *cmd) {
   return (cmd == &g_cmd && g_cmd.recording) ? g_cmd.buffer : VK_NULL_HANDLE;
 }
-VkExtent2D
-kage_rhi_vk_extent(kage_rhi_swapchain *swapchain) {
+VkExtent2D kage_rhi_vk_extent(kage_rhi_swapchain *swapchain) {
   VkExtent2D z = {0u, 0u};
   return (swapchain == &g_swapchain) ? g_swapchain.extent : z;
 }
